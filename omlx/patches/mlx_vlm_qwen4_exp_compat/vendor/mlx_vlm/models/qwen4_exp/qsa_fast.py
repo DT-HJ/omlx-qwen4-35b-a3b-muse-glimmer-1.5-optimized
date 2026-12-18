@@ -34,6 +34,8 @@ _NATIVE_QSA_TOPK_DISABLED = False
 _NATIVE_QSA_TOPK_PROVEN = False
 _NATIVE_QSA_MAIN_DISABLED = False
 _NATIVE_QSA_MAIN_PROVEN = False
+_NATIVE_QSA_MAIN_NVFP4_DISABLED = False
+_NATIVE_QSA_MAIN_NVFP4_PROVEN = False
 _NAX_QSA_MAIN_DISABLED = False
 _NAX_QSA_MAIN_PROVEN = False
 _NAX_QSA_MAIN_Q8_DISABLED = False
@@ -81,7 +83,9 @@ def _native_causal_query_chunk(key_tokens: int) -> int:
         return 4096
     if key_tokens <= 65536:
         return 2048
-    return 1024
+    if key_tokens <= 131072:
+        return 1024
+    return 512
 
 
 # One decode row's QSA block selection. The indexer picks the top block_topk
@@ -2312,6 +2316,68 @@ def _native_sparse_gqa_attention(
         return None
 
 
+def _native_sparse_gqa_attention_nvfp4(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array],
+    values: tuple[mx.array, mx.array],
+    selected_blocks: mx.array,
+    *,
+    q_offset: int,
+) -> mx.array | None:
+    """Non-NAX Steel MMA QSA with on-chip QAT NVFP4 (group_size=16) K/V dequant."""
+
+    global _NATIVE_QSA_MAIN_NVFP4_DISABLED, _NATIVE_QSA_MAIN_NVFP4_PROVEN
+    if _NATIVE_QSA_MAIN_NVFP4_DISABLED:
+        return None
+    if (
+        queries.ndim != 4
+        or queries.shape[0] != 1
+        or queries.shape[1] not in _SPARSE_GQA_QUERY_HEADS
+        or queries.shape[-1] != 256
+        or queries.dtype not in {mx.float16, mx.bfloat16}
+        or not _is_nvfp4_gs16_kv(keys, batch=1, kv_heads=2, head_dim=256)
+        or not _is_nvfp4_gs16_kv(values, batch=1, kv_heads=2, head_dim=256)
+        or keys[0].shape != values[0].shape
+        or selected_blocks.ndim != 3
+        or selected_blocks.shape != (1, queries.shape[2], 512)
+        or q_offset < 0
+        or q_offset + queries.shape[2] > keys[0].shape[2]
+    ):
+        return None
+    if queries.shape[2] < _NATIVE_MAIN_MIN_ROWS:
+        return None
+    try:
+        from omlx.custom_kernels.attention import fast
+
+        if not fast.is_native_available() or not fast.has_symbol(
+            "sparse_gqa_attention_nvfp4"
+        ):
+            _NATIVE_QSA_MAIN_NVFP4_DISABLED = True
+            return None
+        k_w, k_s = keys
+        v_w, v_s = values
+        native_blocks = mx.contiguous(selected_blocks.astype(mx.uint32)[:, None])
+        output = fast.sparse_gqa_attention_nvfp4(
+            queries,
+            k_w,
+            k_s,
+            v_w,
+            v_s,
+            native_blocks,
+            queries.shape[-1] ** -0.5,
+            q_offset,
+            key_tile=64,
+            dimension_tile=64,
+        )
+        if not _NATIVE_QSA_MAIN_NVFP4_PROVEN:
+            mx.eval(output)
+            _NATIVE_QSA_MAIN_NVFP4_PROVEN = True
+        return output.transpose(0, 2, 1, 3)
+    except Exception:
+        _NATIVE_QSA_MAIN_NVFP4_DISABLED = True
+        return None
+
+
 def _nax_sparse_gqa_attention(
     queries: mx.array,
     keys: mx.array,
@@ -2782,6 +2848,25 @@ def contiguous_causal_gathered_qsa(
             and qsa_nax.nax_available()
         ):
             query_chunk = max(query_chunk, _native_causal_query_chunk(key_tokens))
+        elif (
+            is_nvfp4
+            and queries.shape[1] in _SPARSE_GQA_QUERY_HEADS
+            and queries.shape[3] == 256
+            and _kv_heads(keys) == 2
+            and queries.dtype in {mx.float16, mx.bfloat16}
+            and not _NATIVE_QSA_MAIN_NVFP4_DISABLED
+        ):
+            try:
+                from omlx.custom_kernels.attention import fast
+
+                if fast.is_native_available() and fast.has_symbol(
+                    "sparse_gqa_attention_nvfp4"
+                ):
+                    query_chunk = max(
+                        query_chunk, _native_causal_query_chunk(key_tokens)
+                    )
+            except Exception:
+                pass
     if query_chunk <= 0:
         raise ValueError("QSA query chunk must be positive")
 
@@ -2817,6 +2902,7 @@ def contiguous_causal_gathered_qsa(
 
     if (
         quantized_kv
+        and not is_nvfp4
         and use_native_sparse
         and min(max_blocks, block_budget) == 512
         and query_tokens >= _NATIVE_MAIN_MIN_ROWS
@@ -2837,6 +2923,19 @@ def contiguous_causal_gathered_qsa(
 
     outputs: list[mx.array] = []
     groups = num_query_heads // num_key_value_heads
+    # On non-NAX GPUs (M1/M2/M3/M4), casting compact FP8 pooled index keys once
+    # per prefill call (<=16 MiB at 256K) unlocks the native Steel MMA indexer
+    # kernel (avoids [1, T, 4, P] FP32 head-score buffers).
+    pooled_for_native_indexer = pooled
+    if (
+        pooled is not None
+        and pooled.dtype == mx.uint8
+        and not nax_indexer_available()
+        and not _NATIVE_QSA_SCORE_DISABLED
+        and query_tokens >= _NATIVE_SCORE_MIN_ROWS
+        and queries.dtype in {mx.float16, mx.bfloat16}
+    ):
+        pooled_for_native_indexer = mx.from_fp8(pooled, dtype=queries.dtype)
     for start in range(0, query_tokens, query_chunk):
         stop = min(start + query_chunk, query_tokens)
         chunk_tokens = stop - start
@@ -2857,7 +2956,7 @@ def contiguous_causal_gathered_qsa(
             if block_scores is None:
                 block_scores = _native_indexer_scores(
                     chunk_index_queries,
-                    pooled,
+                    pooled_for_native_indexer,
                     head_dim=indexer_head_dim,
                     compress_ratio=ratio,
                     mask_q_offset=query_start + start,
@@ -2931,6 +3030,17 @@ def contiguous_causal_gathered_qsa(
                 if nax_output is not None:
                     outputs.append(nax_output)
                     continue
+                if is_nvfp4:
+                    native_nvfp4_output = _native_sparse_gqa_attention_nvfp4(
+                        queries[:, :, start:stop],
+                        keys,
+                        values,
+                        selected_block_rows,
+                        q_offset=query_start + start,
+                    )
+                    if native_nvfp4_output is not None:
+                        outputs.append(native_nvfp4_output)
+                        continue
             else:
                 nax_output = _nax_sparse_gqa_attention(
                     queries[:, :, start:stop],
@@ -2942,6 +3052,17 @@ def contiguous_causal_gathered_qsa(
                 if nax_output is not None:
                     outputs.append(nax_output)
                     continue
+                if is_nvfp4:
+                    native_nvfp4_output = _native_sparse_gqa_attention_nvfp4(
+                        queries[:, :, start:stop],
+                        keys,
+                        values,
+                        selected_block_rows,
+                        q_offset=query_start + start,
+                    )
+                    if native_nvfp4_output is not None:
+                        outputs.append(native_nvfp4_output)
+                        continue
 
                 native_output = _native_sparse_gqa_attention(
                     queries[:, :, start:stop],

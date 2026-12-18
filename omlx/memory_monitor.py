@@ -743,6 +743,16 @@ class MemoryMonitor:
         if num_tokens <= 0:
             return 0
         if self._prefill_memory_profile is not None:
+            if (
+                isinstance(
+                    self._prefill_memory_profile, _Qwen4ExpPrefillMemoryProfile
+                )
+                and self._kv_bytes_per_token_override is not None
+            ):
+                return (
+                    int(self._kv_bytes_per_token_override * int(num_tokens))
+                    + self._fixed_state_bytes
+                )
             return (
                 self._prefill_memory_profile.estimate_resident_kv_bytes(
                     num_tokens, chunk_tokens=chunk_tokens

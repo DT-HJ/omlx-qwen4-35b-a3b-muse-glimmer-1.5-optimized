@@ -84,6 +84,27 @@ struct Qwen4QSASparseGQAParams {
   int64_t O_strides[3]; ///< Output strides (B, H, L, D = 1)
 };
 
+struct Qwen4QSASparseGQANVFP4Params {
+  int B; ///< Batch size (fixed to one)
+  int q_heads; ///< Main-attention query heads
+  int kv_heads; ///< Main-attention key/value heads
+  int qL; ///< Query rows in this prefill tile
+  int kL; ///< Full cached key/value rows
+  int topk; ///< Fixed-width selected four-token block list per query
+  int gqa_factor; ///< Query heads sharing one key/value head
+  int q_offset; ///< Absolute position of query row zero
+
+  float scale; ///< Attention scale
+
+  int64_t Q_strides[3]; ///< Query strides (B, H, L, D = 1)
+  int64_t Kw_strides[3]; ///< Packed NVFP4 K weight strides (B, Hkv, L, D/8 = 1)
+  int64_t Ks_strides[3]; ///< NVFP4 K E4M3FN scale strides (B, Hkv, L, D/16 = 1)
+  int64_t Vw_strides[3]; ///< Packed NVFP4 V weight strides (B, Hkv, L, D/8 = 1)
+  int64_t Vs_strides[3]; ///< NVFP4 V E4M3FN scale strides (B, Hkv, L, D/16 = 1)
+  int64_t Topk_strides[3]; ///< Selected-token strides (B, 1, L, topk = 1)
+  int64_t O_strides[3]; ///< Output strides (B, H, L, D = 1)
+};
+
 struct AttnChunkReduceParams {
   int C; ///< Number of key chunks
   int H; ///< Heads

@@ -813,3 +813,219 @@ def test_settings_memory_monitor_and_flash_next_warning(caplog):
     assert full_count == 10
     assert estimate_qwen4_exp_kv_bytes_per_token(cfg, nvfp4_caches, 2.0) == 6080.0
     assert estimate_qwen4_exp_kv_bytes_per_token(cfg, int8_fp8_caches, 2.0) == 11200.0
+
+
+def test_native_steel_sparse_gqa_attention_nvfp4_matches_reference():
+    from omlx.custom_kernels.attention import fast as attn_fast
+
+    if not attn_fast.is_native_available() or not attn_fast.has_symbol(
+        "sparse_gqa_attention_nvfp4"
+    ):
+        pytest.skip("native sparse_gqa_attention_nvfp4 kernel unavailable")
+
+    mx.random.seed(123)
+    prev_nax = qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED
+    prev_native = qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED
+    try:
+        qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED = True
+        for num_heads in (16, 24):
+            for dtype in (mx.bfloat16, mx.float16):
+                q = mx.random.normal((1, num_heads, 64, 256)).astype(dtype)
+                k = mx.random.normal((1, 2, 4096, 256)).astype(dtype)
+                v = mx.random.normal((1, 2, 4096, 256)).astype(dtype)
+                k_nv = qsa_nax.quantize_nvfp4_qat(k)
+                v_nv = qsa_nax.quantize_nvfp4_qat(v)
+                iq = mx.random.normal((1, 64, 4, 128)).astype(dtype)
+                pk = mx.to_fp8(mx.random.normal((1, 1024, 128)).astype(dtype))
+                mx.eval(q, k_nv[0], k_nv[1], v_nv[0], v_nv[1], iq, pk)
+
+                qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = False
+                out_native = qsa_fast.contiguous_causal_gathered_qsa(
+                    q,
+                    k_nv,
+                    v_nv,
+                    iq,
+                    None,
+                    None,
+                    num_query_heads=num_heads,
+                    num_key_value_heads=2,
+                    head_dim=256,
+                    indexer_head_dim=128,
+                    compress_ratio=4,
+                    token_budget=2048,
+                    index_key_norm=lambda x: x,
+                    apply_index_rope=lambda x, p: x,
+                    pooled_index_keys=pk,
+                )
+                qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = True
+                out_ref = qsa_fast.contiguous_causal_gathered_qsa(
+                    q,
+                    k_nv,
+                    v_nv,
+                    iq,
+                    None,
+                    None,
+                    num_query_heads=num_heads,
+                    num_key_value_heads=2,
+                    head_dim=256,
+                    indexer_head_dim=128,
+                    compress_ratio=4,
+                    token_budget=2048,
+                    index_key_norm=lambda x: x,
+                    apply_index_rope=lambda x, p: x,
+                    pooled_index_keys=pk,
+                )
+                mx.eval(out_native, out_ref)
+                assert int(mx.sum(mx.isnan(out_native))) == 0
+                diff = mx.abs(
+                    out_native.astype(mx.float32) - out_ref.astype(mx.float32)
+                )
+                tol = 0.02 if dtype == mx.bfloat16 else 0.005
+                assert float(mx.max(diff)) < tol
+    finally:
+        qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED = prev_nax
+        qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = prev_native
+
+
+def test_memory_monitor_resident_kv_honors_nvfp4_override():
+    from omlx.memory_monitor import (
+        MemoryMonitor,
+        _make_qwen4_exp_prefill_memory_profile,
+    )
+
+    cfg = SimpleNamespace(
+        model_type="qwen4_moe",
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        full_attention_interval=4,
+    )
+    profile = _make_qwen4_exp_prefill_memory_profile(cfg, compute_dtype_size=2.0)
+    assert profile is not None
+    mon = MemoryMonitor(max_kv_cache_memory=None, eviction_enabled=False)
+    mon.set_model_info(
+        num_layers=40,
+        num_kv_heads=2,
+        head_dim=256,
+        dtype_size=2.0,
+        num_attention_heads=16,
+        num_kv_cache_layers=10,
+        compute_dtype_size=2.0,
+        kv_bytes_per_token=6080.0,
+        prefill_memory_profile=profile,
+    )
+    assert mon.is_qwen4_gathered_prefill_profile()
+    assert mon.estimate_resident_kv_bytes(262144) == int(6080.0 * 262144)
+
+
+def test_native_steel_sparse_gqa_attention_nvfp4_matches_reference():
+    from omlx.custom_kernels.attention import fast as attn_fast
+
+    if not attn_fast.is_native_available() or not attn_fast.has_symbol(
+        "sparse_gqa_attention_nvfp4"
+    ):
+        pytest.skip("native sparse_gqa_attention_nvfp4 kernel unavailable")
+
+    mx.random.seed(123)
+    prev_nax = qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED
+    prev_native = qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED
+    try:
+        qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED = True
+        for num_heads in (16, 24):
+            for dtype in (mx.bfloat16, mx.float16):
+                q = mx.random.normal((1, num_heads, 64, 256)).astype(dtype)
+                k = mx.random.normal((1, 2, 4096, 256)).astype(dtype)
+                v = mx.random.normal((1, 2, 4096, 256)).astype(dtype)
+                k_nv = qsa_nax.quantize_nvfp4_qat(k)
+                v_nv = qsa_nax.quantize_nvfp4_qat(v)
+                iq = mx.random.normal((1, 64, 4, 128)).astype(dtype)
+                pk = mx.to_fp8(mx.random.normal((1, 1024, 128)).astype(dtype))
+                mx.eval(q, k_nv[0], k_nv[1], v_nv[0], v_nv[1], iq, pk)
+
+                qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = False
+                out_native = qsa_fast.contiguous_causal_gathered_qsa(
+                    q,
+                    k_nv,
+                    v_nv,
+                    iq,
+                    None,
+                    None,
+                    num_query_heads=num_heads,
+                    num_key_value_heads=2,
+                    head_dim=256,
+                    indexer_head_dim=128,
+                    compress_ratio=4,
+                    token_budget=2048,
+                    index_key_norm=lambda x: x,
+                    apply_index_rope=lambda x, p: x,
+                    pooled_index_keys=pk,
+                )
+                qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = True
+                out_ref = qsa_fast.contiguous_causal_gathered_qsa(
+                    q,
+                    k_nv,
+                    v_nv,
+                    iq,
+                    None,
+                    None,
+                    num_query_heads=num_heads,
+                    num_key_value_heads=2,
+                    head_dim=256,
+                    indexer_head_dim=128,
+                    compress_ratio=4,
+                    token_budget=2048,
+                    index_key_norm=lambda x: x,
+                    apply_index_rope=lambda x, p: x,
+                    pooled_index_keys=pk,
+                )
+                mx.eval(out_native, out_ref)
+                assert int(mx.sum(mx.isnan(out_native))) == 0
+                diff = mx.abs(
+                    out_native.astype(mx.float32) - out_ref.astype(mx.float32)
+                )
+                tol = 0.02 if dtype == mx.bfloat16 else 0.005
+                assert float(mx.max(diff)) < tol
+    finally:
+        qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED = prev_nax
+        qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = prev_native
+
+
+def test_memory_monitor_resident_kv_honors_nvfp4_override():
+    from omlx.memory_monitor import (
+        MemoryMonitor,
+        _make_qwen4_exp_prefill_memory_profile,
+    )
+
+    cfg = SimpleNamespace(
+        model_type="qwen4_moe",
+        num_hidden_layers=40,
+        num_attention_heads=16,
+        num_key_value_heads=2,
+        head_dim=256,
+        indexer_n_heads=4,
+        indexer_head_dim=128,
+        indexer_budget=2048,
+        indexer_compress_ratio=4,
+        full_attention_interval=4,
+    )
+    profile = _make_qwen4_exp_prefill_memory_profile(cfg, compute_dtype_size=2.0)
+    assert profile is not None
+    mon = MemoryMonitor(max_kv_cache_memory=None, eviction_enabled=False)
+    mon.set_model_info(
+        num_layers=40,
+        num_kv_heads=2,
+        head_dim=256,
+        dtype_size=2.0,
+        num_attention_heads=16,
+        num_kv_cache_layers=10,
+        compute_dtype_size=2.0,
+        kv_bytes_per_token=6080.0,
+        prefill_memory_profile=profile,
+    )
+    assert mon.is_qwen4_gathered_prefill_profile()
+    assert mon.estimate_resident_kv_bytes(262144) == int(6080.0 * 262144)
