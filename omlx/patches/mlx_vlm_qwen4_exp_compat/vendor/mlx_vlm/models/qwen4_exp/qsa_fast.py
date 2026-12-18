@@ -53,6 +53,9 @@ _GATHER_DEQUANT_NVFP4_VALIDATED: set[tuple] = set()
 _FP8_INDEXER_SCORES_DISABLED = False
 _FP8_INDEXER_SCORES_KERNEL = None
 _FP8_INDEXER_SCORES_VALIDATED: set[tuple] = set()
+_FP8_INDEXER_BLOCK_SCORES_DISABLED = False
+_FP8_INDEXER_BLOCK_SCORES_KERNEL = None
+_FP8_INDEXER_BLOCK_SCORES_VALIDATED: set[tuple] = set()
 
 # Query rows from which each native kernel engages. Measured on M5 (NAX) and
 # M3 Ultra alike; on M3 Ultra Flash-Next at 64k they took Lightning MTP from 48
@@ -1990,11 +1993,13 @@ _FP8_INDEXER_SCORES_SOURCE = r"""
 """
 
 
-def _indexer_keys_to_float(pooled_keys: mx.array) -> mx.array:
-    """Safely convert BF16/FP16/FP32 or uint8 FP8-E4M3FN indexer keys to float32."""
+def _indexer_keys_to_float(
+    pooled_keys: mx.array, dtype: mx.Dtype = mx.float32
+) -> mx.array:
+    """Safely convert BF16/FP16/FP32 or uint8 FP8-E4M3FN indexer keys to float."""
     if pooled_keys.dtype == mx.uint8:
-        return mx.from_fp8(pooled_keys, dtype=mx.float32)
-    return pooled_keys.astype(mx.float32)
+        return mx.from_fp8(pooled_keys, dtype=dtype)
+    return pooled_keys.astype(dtype)
 
 
 def _fp8_indexer_head_scores(
@@ -2048,6 +2053,140 @@ def _fp8_indexer_head_scores(
         )
         @ _indexer_keys_to_float(pooled_keys).swapaxes(-1, -2)
     ).reshape(batch, query_tokens, query_heads, blocks)
+
+
+_FP8_INDEXER_BLOCK_SCORES_SOURCE = r"""
+    // Fused multi-row FP8 E4M3FN indexer block scores:
+    //   q:        [1, R, H, 128] (bf16/fp16/fp32), contiguous
+    //   pk:       [1, P, 128]    (uint8 E4M3FN),   contiguous
+    //   divisor:  [1]            (float32, sqrt(128))
+    //   past_len: [1]            (int32; used when R_COMP > 0)
+    //   out:      [1, R, P]      (float32)
+    constexpr uint TG = 128;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint p = threadgroup_position_in_grid.x * TG + tid;
+    const uint P = uint(pk_shape[1]);
+    const float div = divisor[0];
+
+    threadgroup float tq[R * H * 128];
+    for (uint rh = 0; rh < R * H; ++rh) {
+        tq[rh * 128 + tid] = float(q[size_t(rh) * 128 + tid]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (p >= P) {
+        return;
+    }
+
+    float acc[R * H];
+    for (uint i = 0; i < R * H; ++i) {
+        acc[i] = 0.0f;
+    }
+
+    const device uint32_t* kp32 = (const device uint32_t*)(pk + size_t(p) * 128);
+    for (uint w = 0; w < 32; ++w) {
+        const uint32_t packed = kp32[w];
+        const float k0 = qsa_idx_e4m3_to_float(uchar(packed & 0xFFu));
+        const float k1 = qsa_idx_e4m3_to_float(uchar((packed >> 8) & 0xFFu));
+        const float k2 = qsa_idx_e4m3_to_float(uchar((packed >> 16) & 0xFFu));
+        const float k3 = qsa_idx_e4m3_to_float(uchar((packed >> 24) & 0xFFu));
+        const uint d = w * 4;
+        for (uint rh = 0; rh < R * H; ++rh) {
+            const threadgroup float* qv = tq + rh * 128 + d;
+            acc[rh] += k0 * qv[0] + k1 * qv[1] + k2 * qv[2] + k3 * qv[3];
+        }
+    }
+
+    const int base_past = past_len[0];
+    for (uint r = 0; r < R; ++r) {
+        if (R_COMP > 0) {
+            const uint complete_r = uint(base_past + int(r) + 1) / uint(R_COMP);
+            if (p >= complete_r) {
+                out[size_t(r) * size_t(P) + size_t(p)] = -FLT_MAX;
+                continue;
+            }
+        }
+        float total = 0.0f;
+        for (uint h = 0; h < H; ++h) {
+            const float v = acc[r * H + h];
+            total = (metal::isnan(v) ? v : (v > 0.0f ? v : 0.0f)) + total;
+        }
+        out[size_t(r) * size_t(P) + size_t(p)] = metal::precise::divide(total, div);
+    }
+"""
+
+
+def _fp8_indexer_block_scores(
+    queries: mx.array,
+    pooled_keys: mx.array,
+    head_dim: int,
+    *,
+    past_len: int | None = None,
+    compress_ratio: int | None = None,
+) -> mx.array | None:
+    """Fused multi-row FP32 block scores ``[1, R, P]`` directly from uint8 FP8 keys."""
+    global _FP8_INDEXER_BLOCK_SCORES_DISABLED, _FP8_INDEXER_BLOCK_SCORES_KERNEL
+    if _FP8_INDEXER_BLOCK_SCORES_DISABLED or not mx.metal.is_available():
+        return None
+    if (
+        queries.ndim != 4
+        or pooled_keys.ndim != 3
+        or queries.shape[0] != 1
+        or pooled_keys.shape[0] != 1
+        or head_dim != 128
+        or queries.shape[3] != 128
+        or pooled_keys.shape[2] != 128
+        or queries.dtype not in (mx.bfloat16, mx.float16, mx.float32)
+        or pooled_keys.dtype != mx.uint8
+    ):
+        return None
+    rows = int(queries.shape[1])
+    query_heads = int(queries.shape[2])
+    blocks = int(pooled_keys.shape[1])
+    if rows <= 0 or blocks <= 0 or not 1 <= query_heads <= 8:
+        return None
+    r_comp = 0
+    if past_len is not None and compress_ratio is not None:
+        if past_len < 0 or compress_ratio <= 0:
+            return None
+        r_comp = int(compress_ratio)
+    max_chunk = max(1, 32 // query_heads)
+    try:
+        if _FP8_INDEXER_BLOCK_SCORES_KERNEL is None:
+            _FP8_INDEXER_BLOCK_SCORES_KERNEL = mx.fast.metal_kernel(
+                name="omlx_qwen4_fp8_indexer_block_scores",
+                input_names=["q", "pk", "divisor", "past_len"],
+                output_names=["out"],
+                header=_DECODE_SELECT_HEADER,
+                source=_FP8_INDEXER_BLOCK_SCORES_SOURCE,
+                ensure_row_contiguous=True,
+            )
+        divisor = _select_divisor(head_dim)
+        grid_x = ((blocks + 127) // 128) * 128
+        chunks: list[mx.array] = []
+        for start in range(0, rows, max_chunk):
+            stop = min(start + max_chunk, rows)
+            r_chunk = stop - start
+            q_chunk = queries[:, start:stop]
+            past_val = (int(past_len) + start) if r_comp > 0 else 0
+            past_arr = mx.array([past_val], dtype=mx.int32)
+            (scores,) = _FP8_INDEXER_BLOCK_SCORES_KERNEL(
+                inputs=[q_chunk, pooled_keys, divisor, past_arr],
+                template=[("R", r_chunk), ("H", query_heads), ("R_COMP", r_comp)],
+                grid=(grid_x, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1, r_chunk, blocks)],
+                output_dtypes=[mx.float32],
+            )
+            sig = (queries.dtype, r_chunk, query_heads, r_comp)
+            if sig not in _FP8_INDEXER_BLOCK_SCORES_VALIDATED:
+                mx.eval(scores)
+                _FP8_INDEXER_BLOCK_SCORES_VALIDATED.add(sig)
+            chunks.append(scores)
+        return chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=1)
+    except Exception:
+        _FP8_INDEXER_BLOCK_SCORES_DISABLED = True
+        return None
 
 
 def _portable_indexer_head_scores(
@@ -2216,7 +2355,12 @@ def _nax_indexer_scores(
     return None if scores is None else scores[None]
 
 
-def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
+def _native_topk_indices(
+    scores: mx.array,
+    topk: int,
+    *,
+    min_rows: int = _NATIVE_TOPK_MIN_ROWS,
+) -> mx.array | None:
     """Use Qwen's exact FP32 top-k ABI or fail closed to argpartition."""
 
     global _NATIVE_QSA_TOPK_DISABLED, _NATIVE_QSA_TOPK_PROVEN
@@ -2231,7 +2375,7 @@ def _native_topk_indices(scores: mx.array, topk: int) -> mx.array | None:
         or topk != 512
     ):
         return None
-    if scores.shape[1] < _NATIVE_TOPK_MIN_ROWS:
+    if scores.shape[1] < min_rows:
         return None
     try:
         from omlx.custom_kernels.sparse_index import fast
@@ -2631,6 +2775,7 @@ def contiguous_causal_gathered_qsa_decode(
     compress_ratio: int,
     token_budget: int,
     head_scores: mx.array | None = None,
+    selected_blocks: mx.array | None = None,
     kv_group_size: int | None = None,
     kv_bits: int | None = None,
 ) -> mx.array:
@@ -2678,46 +2823,62 @@ def contiguous_causal_gathered_qsa_decode(
     if pooled_index_keys.shape != (1, max_blocks, indexer_head_dim):
         raise ValueError("QSA decode pooled index-key cache has the wrong shape")
 
-    block_scores = None
-    if head_scores is None:
-        block_scores = _native_indexer_scores(
-            index_queries,
-            pooled_index_keys,
-            head_dim=indexer_head_dim,
-            compress_ratio=compress_ratio,
-            mask_q_offset=key_tokens - 1,
-        )
     selected_tokens = None
-    if block_scores is None:
+    if selected_blocks is not None:
+        selected_blocks = selected_blocks.astype(mx.int32)
+    else:
+        exceeds_fused_select = _select_per_thread(max_blocks) is None
+        block_scores = None
         if head_scores is None:
-            head_scores = _portable_indexer_head_scores(
-                index_queries, pooled_index_keys, indexer_head_dim
-            )
-        if index_queries.shape[1] < _NATIVE_TOPK_MIN_ROWS:
-            # The argpartition path below, in one launch (same sorted tokens).
-            selected_tokens = decode_block_selection_tokens(
-                head_scores,
-                head_dim=indexer_head_dim,
-                key_tokens=key_tokens,
-                compress_ratio=compress_ratio,
-                block_topk=block_budget,
-            )
+            if pooled_index_keys.dtype == mx.uint8 and exceeds_fused_select:
+                # Above 128K (32,768 blocks), decode_block_selection_tokens
+                # cannot engage. Compute fused FP32 block scores directly from
+                # compact FP8 keys and hand off to native qsa_topk_indices.
+                block_scores = _fp8_indexer_block_scores(
+                    index_queries, pooled_index_keys, indexer_head_dim
+                )
+            if block_scores is None:
+                block_scores = _native_indexer_scores(
+                    index_queries,
+                    pooled_index_keys,
+                    head_dim=indexer_head_dim,
+                    compress_ratio=compress_ratio,
+                    mask_q_offset=key_tokens - 1,
+                )
+        if block_scores is None:
+            if head_scores is None:
+                head_scores = _portable_indexer_head_scores(
+                    index_queries, pooled_index_keys, indexer_head_dim
+                )
+            if index_queries.shape[1] < _NATIVE_TOPK_MIN_ROWS:
+                # The argpartition path below, in one launch (same sorted tokens).
+                selected_tokens = decode_block_selection_tokens(
+                    head_scores,
+                    head_dim=indexer_head_dim,
+                    key_tokens=key_tokens,
+                    compress_ratio=compress_ratio,
+                    block_topk=block_budget,
+                )
+            if selected_tokens is None:
+                block_scores = mx.sum(mx.maximum(head_scores, 0), axis=-2) / math.sqrt(
+                    indexer_head_dim
+                )
+
         if selected_tokens is None:
-            block_scores = mx.sum(mx.maximum(head_scores, 0), axis=-2) / math.sqrt(
-                indexer_head_dim
+            selected_blocks = _native_topk_indices(
+                block_scores,
+                block_budget,
+                min_rows=1 if exceeds_fused_select else _NATIVE_TOPK_MIN_ROWS,
             )
+            if selected_blocks is None:
+                selected_blocks = mx.argpartition(
+                    block_scores,
+                    kth=-block_budget,
+                    axis=-1,
+                )[..., -block_budget:].astype(mx.int32)
+                selected_blocks = mx.sort(selected_blocks, axis=-1)
 
     if selected_tokens is None:
-        selected_blocks = _native_topk_indices(block_scores, block_budget)
-        if selected_blocks is None:
-            selected_blocks = mx.argpartition(
-                block_scores,
-                kth=-block_budget,
-                axis=-1,
-            )[..., -block_budget:].astype(mx.int32)
-        # Argpartition/native radix order is not chronological.  Sorting the
-        # selected set preserves the official key order for deterministic SDPA.
-        selected_blocks = mx.sort(selected_blocks, axis=-1)
         selected_tokens = (
             selected_blocks[..., None] * compress_ratio
             + mx.arange(compress_ratio, dtype=mx.int32)
@@ -3209,6 +3370,7 @@ def batched_causal_block_selection(
 
 
 __all__ = [
+    "_fp8_indexer_block_scores",
     "_fp8_indexer_head_scores",
     "_gather_dequant_nvfp4_kv_rows",
     "_gather_dequant_q8_kv_rows",
@@ -3217,6 +3379,8 @@ __all__ = [
     "_is_nvfp4_gs16_kv",
     "_is_quantized_kv",
     "_kv_seq_len",
+    "_native_topk_indices",
+    "_select_per_thread",
     "batched_block_scores",
     "batched_causal_block_selection",
     "contiguous_causal_gathered_qsa",

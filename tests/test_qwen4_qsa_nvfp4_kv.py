@@ -749,6 +749,66 @@ def test_5tensor_ssd_handler_slice_concat_and_signature_isolation():
     assert _canonicalize_layer_cache_types(["BatchQSANVFP4KVCache"]) == ["QSANVFP4KVCache"]
 
 
+def test_compact_fp8_tail_stride_aligns_boundaries_and_skips_unaligned():
+    from omlx.scheduler import Scheduler, junction_end, system_prefix_end
+
+    req = SimpleNamespace(
+        system_prefix_ids=list(range(30)),
+        prompt_token_ids=list(range(60)),
+        generation_prompt_start=46,
+        cached_tokens=0,
+    )
+    assert system_prefix_end(req, 8192, tail_stride=4) == 28
+    assert junction_end(req, 4539, 8192, tail_stride=4) == 0  # 4536 >= limit(46)
+    req_long = SimpleNamespace(
+        prompt_token_ids=list(range(4600)),
+        generation_prompt_start=4545,
+        cached_tokens=0,
+    )
+    assert junction_end(req_long, 4539, 8192, tail_stride=4) == 4536
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.config = SimpleNamespace(paged_cache_block_size=8192)
+    sched.model = SimpleNamespace()
+    sched.paged_ssd_cache_manager = SimpleNamespace(
+        _expected_layer_cache_types=["ArraysCache", "QSANVFP4KVCache"]
+    )
+    sched._boundary_cache_snapshots = {}
+    assert sched._prefill_tail_stride() == 4
+    assert sched._prefill_tail_stride([QSAFP8IndexKVCache()]) == 4
+
+    # gen_start inside prompt aligns down to stride-4 boundary (4539 -> 4536).
+    req_chat = SimpleNamespace(
+        prompt_token_ids=list(range(4543)),
+        generation_prompt_start=4539,
+    )
+    assert sched._prefill_tail_plan(req_chat, 0, 4543, True) == (4536, False)
+    # Already cached up to the aligned 4536 boundary -> no extra tail stop.
+    assert sched._prefill_tail_plan(req_chat, 4536, 7, True) == (None, False)
+
+    # Raw prompt ending off stride-4 (prefill_end=30) pauses at 28 instead of end_tail.
+    req_raw = SimpleNamespace(prompt_token_ids=list(range(31)), generation_prompt_start=0)
+    assert sched._prefill_tail_plan(req_raw, 0, 31, True) == (28, False)
+
+    # _emit_prefill_tail_snapshot rejects unaligned token counts for compact FP8 caches.
+    captured: list[tuple[int, str]] = []
+    sched._on_prefill_boundary_snapshot = lambda rid, sc, tc, source="prefill": (
+        captured.append((tc, source))
+    )
+    compact_caches = [QSAFP8IndexKVCache()]
+    sched._emit_prefill_tail_snapshot(
+        SimpleNamespace(request_id="r1", prompt_token_ids=[]),
+        compact_caches,
+        4539,
+    )
+    sched._emit_prefill_tail_snapshot(
+        SimpleNamespace(request_id="r1", prompt_token_ids=[]),
+        compact_caches,
+        4536,
+    )
+    assert captured == [(4536, "prefill_tail")]
+
+
 def test_settings_memory_monitor_and_flash_next_warning(caplog):
     s_default = ModelSettings()
     assert s_default.turboquant_kv_scheme == "turboquant"
@@ -923,109 +983,136 @@ def test_memory_monitor_resident_kv_honors_nvfp4_override():
     assert mon.estimate_resident_kv_bytes(262144) == int(6080.0 * 262144)
 
 
-def test_native_steel_sparse_gqa_attention_nvfp4_matches_reference():
-    from omlx.custom_kernels.attention import fast as attn_fast
+def test_fp8_indexer_block_scores_bit_exact_and_causal():
+    mx.random.seed(321)
+    for dtype in (mx.bfloat16, mx.float16):
+        pk = mx.to_fp8(mx.random.normal((1, 4096, 128)).astype(dtype))
+        for rows in (1, 4, 6, 8, 12):
+            iq = mx.random.normal((1, rows, 4, 128)).astype(dtype)
+            mx.eval(iq, pk)
 
-    if not attn_fast.is_native_available() or not attn_fast.has_symbol(
-        "sparse_gqa_attention_nvfp4"
+            got = qsa_fast._fp8_indexer_block_scores(iq, pk, 128)
+            assert got is not None
+            ref_hs = qsa_fast._fp8_indexer_head_scores(iq, pk, 128)
+            ref = mx.sum(mx.maximum(ref_hs, 0), axis=-2) / math.sqrt(128)
+            mx.eval(got, ref)
+            assert mx.array_equal(got.view(mx.uint32), ref.view(mx.uint32)).item()
+
+        rows = 8
+        past_len = 4094 * 4 - 2
+        iq = mx.random.normal((1, rows, 4, 128)).astype(dtype)
+        mx.eval(iq, pk)
+        got_causal = qsa_fast._fp8_indexer_block_scores(
+            iq, pk, 128, past_len=past_len, compress_ratio=4
+        )
+        assert got_causal is not None
+        ref_hs = qsa_fast._fp8_indexer_head_scores(iq, pk, 128)
+        ref = mx.sum(mx.maximum(ref_hs, 0), axis=-2) / math.sqrt(128)
+        mx.eval(got_causal, ref)
+        for r in range(rows):
+            complete_r = (past_len + r + 1) // 4
+            assert mx.array_equal(
+                got_causal[0, r, :complete_r].view(mx.uint32),
+                ref[0, r, :complete_r].view(mx.uint32),
+            ).item()
+            assert bool(mx.all(got_causal[0, r, complete_r:] < -1e30).item())
+
+
+def test_long_context_decode_and_verify_over_128k_bit_exact():
+    """Verify >128K decode & MTP verify (crossing 32,768 blocks) match serial fallback."""
+    from omlx.custom_kernels.sparse_index import fast as sparse_fast
+
+    if not sparse_fast.is_native_available() or not sparse_fast.has_symbol(
+        "qsa_topk_indices"
     ):
-        pytest.skip("native sparse_gqa_attention_nvfp4 kernel unavailable")
+        pytest.skip("native qsa_topk_indices kernel unavailable")
 
-    mx.random.seed(123)
-    prev_nax = qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED
-    prev_native = qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED
+    mx.random.seed(999)
+    past_len = 131069
+    length = 8
+    total_tokens = past_len + length
+    total_blocks = total_tokens // 4
+    pk = mx.to_fp8(mx.random.normal((1, total_blocks, 128)).astype(mx.bfloat16))
+    iq = mx.random.normal((1, length, 4, 128)).astype(mx.bfloat16)
+    q = mx.random.normal((1, 16, length, 256)).astype(mx.bfloat16)
+    k_w = mx.random.randint(0, 2**31 - 1, (1, 2, total_tokens, 32), dtype=mx.uint32)
+    k_s = mx.random.randint(1, 110, (1, 2, total_tokens, 16), dtype=mx.uint8)
+    v_w = mx.random.randint(0, 2**31 - 1, (1, 2, total_tokens, 32), dtype=mx.uint32)
+    v_s = mx.random.randint(1, 110, (1, 2, total_tokens, 16), dtype=mx.uint8)
+    mx.eval(pk, iq, q, k_w, k_s, v_w, v_s)
+
+    bs_batched = qsa_fast._fp8_indexer_block_scores(
+        iq, pk, 128, past_len=past_len, compress_ratio=4
+    )
+    assert bs_batched is not None
+    sb_batched = qsa_fast._native_topk_indices(bs_batched, 512, min_rows=1)
+    assert sb_batched is not None
+    mx.eval(sb_batched)
+
+    prev_blk = qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED
+    prev_topk = qsa_fast._NATIVE_QSA_TOPK_DISABLED
     try:
-        qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED = True
-        for num_heads in (16, 24):
-            for dtype in (mx.bfloat16, mx.float16):
-                q = mx.random.normal((1, num_heads, 64, 256)).astype(dtype)
-                k = mx.random.normal((1, 2, 4096, 256)).astype(dtype)
-                v = mx.random.normal((1, 2, 4096, 256)).astype(dtype)
-                k_nv = qsa_nax.quantize_nvfp4_qat(k)
-                v_nv = qsa_nax.quantize_nvfp4_qat(v)
-                iq = mx.random.normal((1, 64, 4, 128)).astype(dtype)
-                pk = mx.to_fp8(mx.random.normal((1, 1024, 128)).astype(dtype))
-                mx.eval(q, k_nv[0], k_nv[1], v_nv[0], v_nv[1], iq, pk)
+        for r in range(length):
+            kt = past_len + r + 1
+            complete = kt // 4
+            assert int(mx.max(sb_batched[0, r]).item()) < complete
 
-                qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = False
-                out_native = qsa_fast.contiguous_causal_gathered_qsa(
-                    q,
-                    k_nv,
-                    v_nv,
-                    iq,
-                    None,
-                    None,
-                    num_query_heads=num_heads,
-                    num_key_value_heads=2,
-                    head_dim=256,
-                    indexer_head_dim=128,
-                    compress_ratio=4,
-                    token_budget=2048,
-                    index_key_norm=lambda x: x,
-                    apply_index_rope=lambda x, p: x,
-                    pooled_index_keys=pk,
-                )
-                qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = True
-                out_ref = qsa_fast.contiguous_causal_gathered_qsa(
-                    q,
-                    k_nv,
-                    v_nv,
-                    iq,
-                    None,
-                    None,
-                    num_query_heads=num_heads,
-                    num_key_value_heads=2,
-                    head_dim=256,
-                    indexer_head_dim=128,
-                    compress_ratio=4,
-                    token_budget=2048,
-                    index_key_norm=lambda x: x,
-                    apply_index_rope=lambda x, p: x,
-                    pooled_index_keys=pk,
-                )
-                mx.eval(out_native, out_ref)
-                assert int(mx.sum(mx.isnan(out_native))) == 0
-                diff = mx.abs(
-                    out_native.astype(mx.float32) - out_ref.astype(mx.float32)
-                )
-                tol = 0.02 if dtype == mx.bfloat16 else 0.005
-                assert float(mx.max(diff)) < tol
+            q_r = mx.contiguous(q[:, :, r : r + 1])
+            k_r = (k_w[:, :, :kt], k_s[:, :, :kt])
+            v_r = (v_w[:, :, :kt], v_s[:, :, :kt])
+            iq_r = iq[:, r : r + 1]
+            pk_r = pk[:, :complete]
+
+            out_batched = qsa_fast.contiguous_causal_gathered_qsa_decode(
+                q_r,
+                k_r,
+                v_r,
+                iq_r,
+                pk_r,
+                num_query_heads=16,
+                num_key_value_heads=2,
+                head_dim=256,
+                indexer_head_dim=128,
+                compress_ratio=4,
+                token_budget=2048,
+                selected_blocks=sb_batched[:, r : r + 1, :],
+            )
+
+            qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED = False
+            qsa_fast._NATIVE_QSA_TOPK_DISABLED = False
+            out_fast_serial = qsa_fast.contiguous_causal_gathered_qsa_decode(
+                q_r,
+                k_r,
+                v_r,
+                iq_r,
+                pk_r,
+                num_query_heads=16,
+                num_key_value_heads=2,
+                head_dim=256,
+                indexer_head_dim=128,
+                compress_ratio=4,
+                token_budget=2048,
+            )
+
+            qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED = True
+            qsa_fast._NATIVE_QSA_TOPK_DISABLED = True
+            out_ref = qsa_fast.contiguous_causal_gathered_qsa_decode(
+                q_r,
+                k_r,
+                v_r,
+                iq_r,
+                pk_r,
+                num_query_heads=16,
+                num_key_value_heads=2,
+                head_dim=256,
+                indexer_head_dim=128,
+                compress_ratio=4,
+                token_budget=2048,
+            )
+            mx.eval(out_batched, out_fast_serial, out_ref)
+            assert mx.array_equal(out_batched, out_ref).item()
+            assert mx.array_equal(out_fast_serial, out_ref).item()
     finally:
-        qsa_fast._NAX_QSA_MAIN_NVFP4_DISABLED = prev_nax
-        qsa_fast._NATIVE_QSA_MAIN_NVFP4_DISABLED = prev_native
+        qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED = prev_blk
+        qsa_fast._NATIVE_QSA_TOPK_DISABLED = prev_topk
 
-
-def test_memory_monitor_resident_kv_honors_nvfp4_override():
-    from omlx.memory_monitor import (
-        MemoryMonitor,
-        _make_qwen4_exp_prefill_memory_profile,
-    )
-
-    cfg = SimpleNamespace(
-        model_type="qwen4_moe",
-        num_hidden_layers=40,
-        num_attention_heads=16,
-        num_key_value_heads=2,
-        head_dim=256,
-        indexer_n_heads=4,
-        indexer_head_dim=128,
-        indexer_budget=2048,
-        indexer_compress_ratio=4,
-        full_attention_interval=4,
-    )
-    profile = _make_qwen4_exp_prefill_memory_profile(cfg, compute_dtype_size=2.0)
-    assert profile is not None
-    mon = MemoryMonitor(max_kv_cache_memory=None, eviction_enabled=False)
-    mon.set_model_info(
-        num_layers=40,
-        num_kv_heads=2,
-        head_dim=256,
-        dtype_size=2.0,
-        num_attention_heads=16,
-        num_kv_cache_layers=10,
-        compute_dtype_size=2.0,
-        kv_bytes_per_token=6080.0,
-        prefill_memory_profile=profile,
-    )
-    assert mon.is_qwen4_gathered_prefill_profile()
-    assert mon.estimate_resident_kv_bytes(262144) == int(6080.0 * 262144)

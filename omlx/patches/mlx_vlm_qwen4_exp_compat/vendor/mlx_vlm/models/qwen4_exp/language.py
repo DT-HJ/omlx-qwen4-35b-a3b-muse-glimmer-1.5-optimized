@@ -62,13 +62,16 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
+    _fp8_indexer_block_scores,
     _fp8_indexer_head_scores,
     _gather_dequant_quantized_kv_rows,
     _indexer_keys_to_float,
     _is_nvfp4_gs16_kv,
     _is_q8_gs64_kv,
     _is_quantized_kv,
+    _native_topk_indices,
     _portable_indexer_head_scores,
+    _select_per_thread,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
     contiguous_causal_gathered_qsa,
@@ -3958,7 +3961,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         kv_group_size = cache.group_size if quantized_cache else None
         kv_bits = cache.bits if quantized_cache else None
         grouped_scores = None
-        if 2 <= length <= 4 and (past_len + 1) // ratio > self.indexer.block_topk:
+        grouped_selected_blocks = None
+        if (
+            2 <= length <= 16
+            and (past_len + 1) // ratio > self.indexer.block_topk
+            and (getattr(cache, "is_compact_fp8_indexer", False) or length <= 4)
+        ):
             cache.update_indexer(raw_index_keys, text_position_ids)
             bank = cache.pooled_indexer_keys(
                 ratio,
@@ -3966,9 +3974,25 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 self.indexer._apply_rope,
                 cache_tag=self.indexer,
             )
-            grouped_scores = _portable_indexer_head_scores(
-                index_queries, bank, self.indexer.head_dim
-            )
+            max_blocks = int(bank.shape[1])
+            if bank.dtype == mx.uint8 and _select_per_thread(max_blocks) is None:
+                grouped_block_scores = _fp8_indexer_block_scores(
+                    index_queries,
+                    bank,
+                    self.indexer.head_dim,
+                    past_len=past_len,
+                    compress_ratio=ratio,
+                )
+                if grouped_block_scores is not None:
+                    grouped_selected_blocks = _native_topk_indices(
+                        grouped_block_scores,
+                        self.indexer.block_topk,
+                        min_rows=1,
+                    )
+            if grouped_selected_blocks is None:
+                grouped_scores = _portable_indexer_head_scores(
+                    index_queries, bank, self.indexer.head_dim
+                )
 
         outputs = []
         for row in range(length):
@@ -3976,7 +4000,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             # A decode step's query is a contiguous [1, H, 1, D] array; the
             # native decode SDPA accepts only that layout.
             row_queries = mx.contiguous(queries[:, :, row : row + 1])
-            if grouped_scores is None:
+            if grouped_scores is None and grouped_selected_blocks is None:
                 cache.update_indexer(
                     raw_index_keys[:, row : row + 1],
                     text_position_ids[..., row : row + 1],
@@ -3989,17 +4013,22 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 row_values = values[..., :key_tokens, :]
             if key_tokens // self.indexer.compress_ratio > self.indexer.block_topk:
                 row_scores = None
-                if grouped_scores is None:
+                row_selected_blocks = None
+                if grouped_selected_blocks is not None:
+                    complete = key_tokens // ratio
+                    pooled_index_keys = bank[:, :complete]
+                    row_selected_blocks = grouped_selected_blocks[:, row : row + 1, :]
+                elif grouped_scores is not None:
+                    complete = key_tokens // ratio
+                    pooled_index_keys = bank[:, :complete]
+                    row_scores = grouped_scores[:, row : row + 1, :, :complete]
+                else:
                     pooled_index_keys = cache.pooled_indexer_keys(
                         ratio,
                         self.indexer.k_layernorm,
                         self.indexer._apply_rope,
                         cache_tag=self.indexer,
                     )
-                else:
-                    complete = key_tokens // ratio
-                    pooled_index_keys = bank[:, :complete]
-                    row_scores = grouped_scores[:, row : row + 1, :, :complete]
                 output = contiguous_causal_gathered_qsa_decode(
                     row_queries,
                     row_keys,
@@ -4013,9 +4042,26 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     compress_ratio=self.indexer.compress_ratio,
                     token_budget=self.indexer.token_budget,
                     head_scores=row_scores,
+                    selected_blocks=row_selected_blocks,
                     kv_group_size=kv_group_size,
                     kv_bits=kv_bits,
                 )
+            elif quantized_cache and getattr(cache, "mode", "affine") == "nvfp4":
+                dense_k = _dequantize_kv_parts(
+                    *(mx.contiguous(p) for p in row_keys),
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=row_queries.dtype,
+                )
+                dense_v = _dequantize_kv_parts(
+                    *(mx.contiguous(p) for p in row_values),
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=row_queries.dtype,
+                )
+                output = mx.fast.scaled_dot_product_attention(
+                    row_queries, dense_k, dense_v, scale=self.scale, mask=None
+                ).transpose(0, 2, 1, 3)
             else:
                 output = q35_language.scaled_dot_product_attention(
                     row_queries,
