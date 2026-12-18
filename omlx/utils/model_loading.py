@@ -1055,6 +1055,18 @@ def maybe_apply_pre_load_patches(
                 else "resident" if model_settings is not None else None
             ),
             mtp_enabled=mtp_active,
+            kv_scheme=(
+                getattr(model_settings, "turboquant_kv_scheme", None)
+                if model_settings is not None
+                and getattr(model_settings, "turboquant_kv_enabled", False)
+                else None
+            ),
+            qsa_indexer_kv_dtype=(
+                getattr(model_settings, "qwen4_qsa_indexer_kv_dtype", "auto")
+                if model_settings is not None
+                else "auto"
+            ),
+            model_type=model_type,
         )
 
     if for_vlm and model_type == "glm5_next":

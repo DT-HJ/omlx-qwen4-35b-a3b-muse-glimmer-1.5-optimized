@@ -2194,10 +2194,10 @@ class BatchQuantizedKVCache(_BaseCache):
         k_rows = [_row(c, "keys") for c in caches]
         v_rows = [_row(c, "values") for c in caches]
         out.keys = tuple(
-            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(3)
+            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(len(k_rows[0]))
         )
         out.values = tuple(
-            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(3)
+            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(len(v_rows[0]))
         )
         out.offset = mx.array(lengths, dtype=mx.int32)
         out.left_padding = mx.array(left_padding, dtype=mx.int32)

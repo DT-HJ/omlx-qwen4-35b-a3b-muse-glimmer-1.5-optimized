@@ -2040,8 +2040,14 @@ _FULL_KV_CACHE_CLASS_NAMES = frozenset(
     {
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
         "BatchQSAKVCache",
         "BatchQSAQuantizedKVCache",
+        "BatchQSANVFP4KVCache",
+        "BatchQSAInt8FP8KVCache",
+        "BatchQSAFP8IndexKVCache",
     }
 )
 
@@ -2133,14 +2139,14 @@ def estimate_qwen4_exp_kv_bytes_per_token(
         return None
 
     try:
-        qsa_layers = sum(
-            1
+        qsa_caches = [
+            cache
             for cache in cache_list
             if type(cache).__name__ in _FULL_KV_CACHE_CLASS_NAMES
-        )
+        ]
     except Exception:
         return None
-    if qsa_layers <= 0:
+    if not qsa_caches:
         return None
 
     num_kv_heads = _cfg_get(config, "num_key_value_heads")
@@ -2150,19 +2156,55 @@ def estimate_qwen4_exp_kv_bytes_per_token(
         return None
     if not isinstance(dtype_size, (int, float)) or dtype_size <= 0:
         return None
-    effective_kv_dtype = dtype_size if kv_dtype_size is None else kv_dtype_size
-    if not isinstance(effective_kv_dtype, (int, float)) or effective_kv_dtype <= 0:
+    if kv_dtype_size is not None and (
+        not isinstance(kv_dtype_size, (int, float)) or kv_dtype_size <= 0
+    ):
         return None
 
-    # QSA keeps ordinary K/V, one raw index-key vector, and up to three int64
-    # MRoPE coordinates for every cached token. Text-only positions use one
-    # coordinate, but charging all three keeps image requests conservative.
-    per_layer = (
-        2 * num_kv_heads * head_dim * float(effective_kv_dtype)
-        + indexer_head_dim * float(dtype_size)
-        + 3 * 8
-    )
-    return float(qsa_layers * per_layer)
+    compress_ratio = _cfg_get(config, "indexer_compress_ratio")
+    if not _pos_int(compress_ratio):
+        compress_ratio = 4
+    bf16_aux_per_layer = indexer_head_dim * float(dtype_size) + 3 * 8
+    fp8_aux_per_layer = float(indexer_head_dim) / float(compress_ratio)
+    _nvfp4_names = {"QSANVFP4KVCache", "BatchQSANVFP4KVCache"}
+    _quant_names = {
+        "QSAQuantizedKVCache",
+        "BatchQSAQuantizedKVCache",
+        "QSAInt8FP8KVCache",
+        "BatchQSAInt8FP8KVCache",
+    }
+    _fp8_idx_names = {
+        "QSANVFP4KVCache",
+        "BatchQSANVFP4KVCache",
+        "QSAInt8FP8KVCache",
+        "BatchQSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
+        "BatchQSAFP8IndexKVCache",
+    }
+
+    total = 0.0
+    for cache in qsa_caches:
+        name = type(cache).__name__
+        mode = getattr(cache, "mode", None)
+        if kv_dtype_size is not None:
+            kv_elem_bytes = float(kv_dtype_size)
+        elif name in _nvfp4_names or mode == "nvfp4":
+            bits = int(getattr(cache, "bits", 4) or 4)
+            group_size = int(getattr(cache, "group_size", 16) or 16)
+            # NVFP4: 4-bit E2M1 payload + 1-byte E4M3FN scale per group_size.
+            kv_elem_bytes = (bits / 8.0) + (1.0 / float(group_size))
+        elif name in _quant_names:
+            bits = int(getattr(cache, "bits", 8) or 8)
+            group_size = int(getattr(cache, "group_size", 64) or 64)
+            kv_elem_bytes = (bits / 8.0) + (2.0 * float(dtype_size)) / float(group_size)
+        else:
+            kv_elem_bytes = float(dtype_size)
+        is_fp8_idx = bool(
+            getattr(cache, "is_compact_fp8_indexer", False) or name in _fp8_idx_names
+        )
+        aux_per_layer = fp8_aux_per_layer if is_fp8_idx else bf16_aux_per_layer
+        total += 2 * num_kv_heads * head_dim * kv_elem_bytes + aux_per_layer
+    return float(total)
 
 
 def estimate_mistral_large5_kv_bytes_per_token(

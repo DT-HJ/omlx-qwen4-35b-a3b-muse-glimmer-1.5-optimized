@@ -71,6 +71,9 @@ _SLICEABLE_CACHE_TYPES = frozenset(
         "MiniMaxM3KVCache",
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
     }
 )
 

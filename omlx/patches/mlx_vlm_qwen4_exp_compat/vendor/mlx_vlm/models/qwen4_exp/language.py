@@ -44,6 +44,7 @@ from .cache import (
     BatchQuantizedKVCache,
     KVCache,
     QuantizedKVCache,
+    _quantize_kv_tensor,
     dynamic_roll,
 )
 from mlx_vlm.models.cache import ArraysCache
@@ -61,6 +62,12 @@ from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
 from .qsa_batch_rows import batched_rows_attention
 from .qsa_fast import (
+    _fp8_indexer_head_scores,
+    _gather_dequant_quantized_kv_rows,
+    _indexer_keys_to_float,
+    _is_nvfp4_gs16_kv,
+    _is_q8_gs64_kv,
+    _is_quantized_kv,
     _portable_indexer_head_scores,
     batched_causal_block_selection,
     batched_indexer_scores_exact,
@@ -85,7 +92,32 @@ install_capacity_methods(BatchKVCache)
 
 _PLE_RUNTIME_MODEL_PATH: Path | None = None
 _PLE_RUNTIME_MODE = "resident"
+_QSA_INDEXER_KV_DTYPE_RUNTIME: str = "bf16"
 _HYPER_SPLIT_INDICES: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
+
+
+def configure_qsa_kv_runtime(
+    *,
+    kv_scheme: str | None = None,
+    indexer_kv_dtype: str = "auto",
+) -> str:
+    """Configure default QSA indexer representation for subsequent models."""
+    global _QSA_INDEXER_KV_DTYPE_RUNTIME
+    idx_dtype = str(indexer_kv_dtype or "auto").strip().lower()
+    if idx_dtype not in ("auto", "bf16", "fp8"):
+        raise ValueError(
+            f"Unsupported Qwen4 QSA indexer KV dtype: {indexer_kv_dtype!r} "
+            "(expected 'auto', 'bf16', or 'fp8')"
+        )
+    norm_scheme = str(kv_scheme or "").strip().lower()
+    resolved = ("fp8" if norm_scheme == "nvfp4" else "bf16") if idx_dtype == "auto" else idx_dtype
+    _QSA_INDEXER_KV_DTYPE_RUNTIME = resolved
+    return resolved
+
+
+def get_qsa_kv_runtime() -> str:
+    """Return active default QSA indexer representation ('bf16' or 'fp8')."""
+    return _QSA_INDEXER_KV_DTYPE_RUNTIME
 
 
 def _rank_two_text_position_ids(
@@ -240,6 +272,16 @@ def _promote_indexer_positions(
     return cached, position_ids
 
 
+
+def _dequantize_kv_parts(*parts, group_size: int, bits: int, dtype: mx.Dtype):
+    """Dequantize cache parts: ``(w, s, b)`` affine or ``(w, s)`` NVFP4."""
+    if len(parts) == 2:
+        return mx.dequantize(
+            *parts, group_size=group_size, bits=bits, mode="nvfp4", dtype=dtype
+        )
+    return mx.dequantize(*parts, group_size=group_size, bits=bits, dtype=dtype)
+
+
 class _QSAIndexerCache:
     """Capacity-backed raw and completed-block state shared by QSA caches.
 
@@ -250,14 +292,67 @@ class _QSAIndexerCache:
     """
 
     index_step = 8192
+    _compact_tail_blocks = 4
+    _compact_raw_step = 64
+    _compact_pooled_step = 1024
 
-    def _init_indexer_cache(self):
+    def _init_indexer_cache(self, indexer_kv_dtype: str = "bf16"):
+        if indexer_kv_dtype not in ("bf16", "fp8"):
+            raise ValueError(f"Unsupported QSA indexer KV dtype: {indexer_kv_dtype!r}")
+        self._indexer_kv_dtype = indexer_kv_dtype
+        self._raw_tail_start = 0
         self._index_keys = None
         self._index_position_ids = None
         self._index_offset = 0
         self._index_capacity_managed = True
         self._index_reserved_tokens = 0
         self._invalidate_pooled_indexer()
+
+    @property
+    def indexer_kv_dtype(self) -> str:
+        return getattr(self, "_indexer_kv_dtype", "bf16")
+
+    @property
+    def is_compact_fp8_indexer(self) -> bool:
+        return self.indexer_kv_dtype == "fp8"
+
+    @property
+    def indexer_length(self) -> int:
+        return self._index_offset
+
+    @property
+    def compressed_index_keys(self) -> Optional[mx.array]:
+        if self._pooled_index_keys is None or self._pooled_index_offset == 0:
+            return None
+        return self._pooled_index_keys[:, : self._pooled_index_offset]
+
+    def indexer_aligned_with(self, width: int) -> bool:
+        """True when indexer state covers exactly ``width`` tokens."""
+        width = int(width)
+        if width == 0:
+            return self._index_offset == 0
+        if self._index_offset != width:
+            return False
+        tail_start = getattr(self, "_raw_tail_start", 0)
+        tail_len = width - tail_start
+        if tail_len < 0:
+            return False
+        if tail_start > 0:
+            if (
+                self._pooled_index_keys is None
+                or not self._pooled_index_ratio
+                or self._pooled_index_offset * self._pooled_index_ratio < tail_start
+            ):
+                return False
+        if tail_len > 0:
+            if self._index_keys is None or self._index_position_ids is None:
+                return False
+            if (
+                self._index_keys.shape[1] < tail_len
+                or self._index_position_ids.shape[-1] < tail_len
+            ):
+                return False
+        return True
 
     def reserve_index_capacity(self, tokens: int) -> None:
         """Reserve a stepped prefill horizon; later growth uses plain steps."""
@@ -268,11 +363,15 @@ class _QSAIndexerCache:
     def index_keys(self):
         if self._index_keys is None:
             return None
-        return self._index_keys[:, : self._index_offset]
+        tail_len = self._index_offset - getattr(self, "_raw_tail_start", 0)
+        if tail_len <= 0:
+            return self._index_keys[:, :0]
+        return self._index_keys[:, :tail_len]
 
     @index_keys.setter
     def index_keys(self, value):
         self._index_keys = value
+        self._raw_tail_start = 0
         self._index_offset = 0 if value is None else int(value.shape[1])
         self._index_capacity_managed = False
         self._invalidate_pooled_indexer()
@@ -281,7 +380,10 @@ class _QSAIndexerCache:
     def index_position_ids(self):
         if self._index_position_ids is None:
             return None
-        return self._index_position_ids[..., : self._index_offset]
+        tail_len = self._index_offset - getattr(self, "_raw_tail_start", 0)
+        if tail_len <= 0:
+            return self._index_position_ids[..., :0]
+        return self._index_position_ids[..., :tail_len]
 
     @index_position_ids.setter
     def index_position_ids(self, value):
@@ -297,11 +399,58 @@ class _QSAIndexerCache:
             or keys.shape[1] != position_ids.shape[-1]
         ):
             raise ValueError("Restored QSA raw keys and positions are misaligned")
+        self._raw_tail_start = 0
         self._index_keys = keys
         self._index_position_ids = position_ids
         self._index_offset = 0 if keys is None else int(keys.shape[1])
         self._index_capacity_managed = False
         self._invalidate_pooled_indexer()
+
+    def _restore_compact_indexer_state(
+        self,
+        compressed_index_keys: Optional[mx.array],
+        raw_tail_keys: Optional[mx.array] = None,
+        raw_tail_positions: Optional[mx.array] = None,
+        *,
+        compress_ratio: int = 4,
+        total_tokens: Optional[int] = None,
+    ) -> None:
+        if (raw_tail_keys is None) != (raw_tail_positions is None):
+            raise ValueError("QSA raw tail keys and positions must be restored together")
+        if raw_tail_keys is not None and (
+            raw_tail_keys.ndim != 3
+            or raw_tail_positions.ndim not in {2, 3}
+            or raw_tail_keys.shape[1] != raw_tail_positions.shape[-1]
+        ):
+            raise ValueError("Restored QSA raw tail keys and positions are misaligned")
+        if compressed_index_keys is not None and compressed_index_keys.ndim != 3:
+            raise ValueError(
+                "Restored QSA compressed_index_keys must be 3-D [B, blocks, D]"
+            )
+        n_blocks = (
+            0 if compressed_index_keys is None else int(compressed_index_keys.shape[1])
+        )
+        tail_len = 0 if raw_tail_keys is None else int(raw_tail_keys.shape[1])
+        if total_tokens is None:
+            raw_tail_start = n_blocks * compress_ratio
+            index_offset = raw_tail_start + tail_len
+        else:
+            index_offset = int(total_tokens)
+            raw_tail_start = index_offset - tail_len
+            if raw_tail_start < 0 or raw_tail_start > n_blocks * compress_ratio:
+                raise ValueError(
+                    "Restored compact QSA indexer lengths are inconsistent: "
+                    f"total_tokens={index_offset}, n_blocks={n_blocks}, tail_len={tail_len}"
+                )
+        self._pooled_index_keys = compressed_index_keys
+        self._pooled_index_offset = n_blocks
+        self._pooled_index_ratio = compress_ratio if n_blocks else None
+        self._pooled_index_tag = None
+        self._raw_tail_start = raw_tail_start
+        self._index_offset = index_offset
+        self._index_keys = raw_tail_keys
+        self._index_position_ids = raw_tail_positions
+        self._index_capacity_managed = False
 
     @staticmethod
     def _growth_capacity(current: int, needed: int, step: int) -> int:
@@ -334,7 +483,13 @@ class _QSAIndexerCache:
             )
         if needed <= current:
             return
-        if self._index_capacity_managed or self._index_reserved_tokens:
+        used = self._index_offset - getattr(self, "_raw_tail_start", 0)
+        if self.is_compact_fp8_indexer:
+            # Compact mode evicts raw history right after pooling; avoid
+            # reserving 128K of BF16 raw keys on the first decode append.
+            step = self._compact_raw_step
+            capacity = ((needed + step - 1) // step) * step
+        elif self._index_capacity_managed or self._index_reserved_tokens:
             capacity = self._next_capacity(current, needed, self.index_step)
         else:
             # The backing buffers belong to a restore/reconstruction caller, so
@@ -355,13 +510,9 @@ class _QSAIndexerCache:
         else:
             position_shape = (sample_positions.shape[0], capacity)
         new_positions = mx.zeros(position_shape, dtype=sample_positions.dtype)
-        if self._index_keys is not None and self._index_offset:
-            new_keys[:, : self._index_offset] = self._index_keys[
-                :, : self._index_offset
-            ]
-            new_positions[..., : self._index_offset] = self._index_position_ids[
-                ..., : self._index_offset
-            ]
+        if self._index_keys is not None and used > 0:
+            new_keys[:, :used] = self._index_keys[:, :used]
+            new_positions[..., :used] = self._index_position_ids[..., :used]
         self._index_keys = new_keys
         self._index_position_ids = new_positions
         self._index_capacity_managed = True
@@ -373,6 +524,7 @@ class _QSAIndexerCache:
         if position_ids.shape[-1] != length:
             raise ValueError("QSA index update keys and positions are misaligned")
 
+        used = self._index_offset - getattr(self, "_raw_tail_start", 0)
         if self._index_position_ids is not None:
             if self._index_position_ids.ndim == 3 and position_ids.ndim == 2:
                 position_ids = mx.broadcast_to(
@@ -383,9 +535,7 @@ class _QSAIndexerCache:
                 # MRoPE promotion is rare. Collapse the old position backing to
                 # its logical prefix so the capacity grow below creates a
                 # writable three-coordinate allocation.
-                old_positions = self._index_position_ids[
-                    ..., : self._index_offset
-                ]
+                old_positions = self._index_position_ids[..., :used]
                 self._index_position_ids = mx.broadcast_to(
                     old_positions[None],
                     (position_ids.shape[0], *old_positions.shape),
@@ -394,11 +544,11 @@ class _QSAIndexerCache:
             elif self._index_position_ids.ndim != position_ids.ndim:
                 raise ValueError("QSA position rank changed incompatibly")
 
-        end = self._index_offset + length
-        self._ensure_indexer_capacity(keys, position_ids, end)
-        self._index_keys[:, self._index_offset : end] = keys
-        self._index_position_ids[..., self._index_offset : end] = position_ids
-        self._index_offset = end
+        new_used = used + length
+        self._ensure_indexer_capacity(keys, position_ids, new_used)
+        self._index_keys[:, used:new_used] = keys
+        self._index_position_ids[..., used:new_used] = position_ids
+        self._index_offset += length
         return self.index_keys, self.index_position_ids
 
     def _invalidate_pooled_indexer(self):
@@ -417,36 +567,65 @@ class _QSAIndexerCache:
     ) -> mx.array:
         """Return the completed block bank, computing only its new suffix."""
 
-        if self._index_keys is None or self._index_position_ids is None:
-            raise ValueError("QSA pooled keys require raw indexer state")
         complete_blocks = self._index_offset // compress_ratio
+        tail_start = getattr(self, "_raw_tail_start", 0)
         if (
+            self._pooled_index_keys is not None
+            and self._pooled_index_tag is None
+            and self._pooled_index_ratio in (None, compress_ratio)
+            and self._pooled_index_offset <= complete_blocks
+        ):
+            # Adopt a restored SSD block bank without wiping historical blocks.
+            self._pooled_index_ratio = compress_ratio
+            self._pooled_index_tag = cache_tag
+        elif (
             self._pooled_index_ratio != compress_ratio
             or self._pooled_index_tag is not cache_tag
             or self._pooled_index_offset > complete_blocks
         ):
+            if tail_start > 0:
+                raise ValueError(
+                    "Cannot rebuild compact FP8 QSA pooled blocks after raw "
+                    "history eviction"
+                )
             self._invalidate_pooled_indexer()
             self._pooled_index_ratio = compress_ratio
             self._pooled_index_tag = cache_tag
 
         start_block = self._pooled_index_offset
         if start_block < complete_blocks:
+            req_start = start_block * compress_ratio
+            req_end = complete_blocks * compress_ratio
+            if (
+                req_start < tail_start
+                or self._index_keys is None
+                or self._index_position_ids is None
+            ):
+                raise ValueError("QSA pooled keys require raw indexer state")
+            rel_start = req_start - tail_start
+            rel_end = req_end - tail_start
             new_pooled = pool_completed_index_keys(
-                self.index_keys,
-                self.index_position_ids,
+                self._index_keys[:, rel_start:rel_end],
+                self._index_position_ids[..., rel_start:rel_end],
                 compress_ratio=compress_ratio,
                 index_key_norm=index_key_norm,
                 apply_index_rope=apply_index_rope,
-                start_block=start_block,
-                stop_block=complete_blocks,
+                start_block=0,
+                stop_block=complete_blocks - start_block,
             )
+            if self.is_compact_fp8_indexer:
+                new_pooled = mx.to_fp8(new_pooled)
             current_capacity = (
                 0
                 if self._pooled_index_keys is None
                 else int(self._pooled_index_keys.shape[1])
             )
             if complete_blocks > current_capacity:
-                block_step = max(1, self.index_step // compress_ratio)
+                block_step = (
+                    self._compact_pooled_step
+                    if self.is_compact_fp8_indexer
+                    else max(1, self.index_step // compress_ratio)
+                )
                 reserved = getattr(self, "_index_reserved_tokens", 0)
                 capacity = self._next_capacity(
                     current_capacity,
@@ -466,23 +645,136 @@ class _QSAIndexerCache:
             self._pooled_index_keys[:, start_block:complete_blocks] = new_pooled
             self._pooled_index_offset = complete_blocks
 
+        if self.is_compact_fp8_indexer and self._index_keys is not None:
+            keep_from = max(
+                tail_start,
+                (complete_blocks - self._compact_tail_blocks) * compress_ratio,
+            )
+            if keep_from > tail_start:
+                rel_keep = keep_from - tail_start
+                rel_end = self._index_offset - tail_start
+                if rel_end > rel_keep:
+                    self._index_keys = mx.contiguous(
+                        self._index_keys[:, rel_keep:rel_end]
+                    )
+                    self._index_position_ids = mx.contiguous(
+                        self._index_position_ids[..., rel_keep:rel_end]
+                    )
+                    self._index_capacity_managed = False
+                else:
+                    self._index_keys = None
+                    self._index_position_ids = None
+                    self._index_capacity_managed = True
+                self._raw_tail_start = keep_from
+
         if self._pooled_index_keys is None:
+            if self._index_keys is None:
+                raise ValueError("QSA pooled keys require raw or restored indexer state")
+            empty_dtype = (
+                mx.uint8 if self.is_compact_fp8_indexer else self._index_keys.dtype
+            )
             return mx.zeros(
                 (self._index_keys.shape[0], 0, self._index_keys.shape[-1]),
-                dtype=self._index_keys.dtype,
+                dtype=empty_dtype,
             )
         return self._pooled_index_keys[:, : self._pooled_index_offset]
 
     def _trim_indexer(self, length: int):
-        self._index_offset = min(self._index_offset, max(0, int(length)))
-        # Trim leaves completed prefix blocks intact; only re-pool the new tail.
-        if self._pooled_index_keys is not None and self._pooled_index_ratio:
-            self._pooled_index_offset = min(
-                self._pooled_index_offset,
-                self._index_offset // self._pooled_index_ratio,
-            )
-        else:
-            self._invalidate_pooled_indexer()
+        new_len = min(self._index_offset, max(0, int(length)))
+        tail_start = getattr(self, "_raw_tail_start", 0)
+        if not self.is_compact_fp8_indexer or new_len >= tail_start:
+            self._index_offset = new_len
+            # Trim leaves completed prefix blocks intact; only re-pool the new tail.
+            if self._pooled_index_keys is not None and self._pooled_index_ratio:
+                self._pooled_index_offset = min(
+                    self._pooled_index_offset,
+                    self._index_offset // self._pooled_index_ratio,
+                )
+            else:
+                self._invalidate_pooled_indexer()
+            return
+
+        if new_len == 0:
+            self._index_offset = 0
+            self._raw_tail_start = 0
+            self._index_keys = None
+            self._index_position_ids = None
+            self._index_capacity_managed = True
+            self._pooled_index_offset = 0
+            return
+
+        ratio = self._pooled_index_ratio or 4
+        if (
+            new_len % ratio == 0
+            and self._pooled_index_keys is not None
+            and (new_len // ratio) <= self._pooled_index_offset
+        ):
+            self._index_offset = new_len
+            self._pooled_index_offset = new_len // ratio
+            self._raw_tail_start = new_len
+            self._index_keys = None
+            self._index_position_ids = None
+            self._index_capacity_managed = True
+            return
+
+        raise ValueError(
+            f"Cannot trim compact FP8 QSA indexer to unaligned offset {new_len} "
+            f"below rolling raw tail start {tail_start}"
+        )
+
+    def _copy_indexer_row(self, target: "_QSAIndexerCache", idx: int) -> None:
+        """Copy batch row ``idx``'s indexer state (BF16 or compact FP8) into ``target``."""
+        if not self.is_compact_fp8_indexer:
+            if self.index_keys is not None:
+                index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+                if self.index_position_ids.ndim == 3:
+                    index_position_ids = mx.contiguous(
+                        self.index_position_ids[:, idx : idx + 1]
+                    )
+                else:
+                    index_position_ids = mx.contiguous(
+                        self.index_position_ids[idx : idx + 1]
+                    )
+                target._restore_indexer_state(index_keys, index_position_ids)
+            return
+
+        compressed = self.compressed_index_keys
+        if compressed is not None:
+            compressed = mx.contiguous(compressed[idx : idx + 1])
+        tail_keys = None
+        tail_pos = None
+        if self.index_keys is not None and self.index_keys.shape[1] > 0:
+            tail_keys = mx.contiguous(self.index_keys[idx : idx + 1])
+            if self.index_position_ids.ndim == 3:
+                tail_pos = mx.contiguous(self.index_position_ids[:, idx : idx + 1])
+            else:
+                tail_pos = mx.contiguous(self.index_position_ids[idx : idx + 1])
+        target._restore_compact_indexer_state(
+            compressed,
+            tail_keys,
+            tail_pos,
+            compress_ratio=self._pooled_index_ratio or 4,
+            total_tokens=self._index_offset,
+        )
+        target._pooled_index_tag = self._pooled_index_tag
+
+    def _filter_indexer_rows(self, batch_indices) -> None:
+        if self._index_keys is not None:
+            tail_len = self._index_offset - getattr(self, "_raw_tail_start", 0)
+            self._index_keys = self._index_keys[batch_indices, :tail_len]
+            if self._index_position_ids.ndim == 3:
+                self._index_position_ids = self._index_position_ids[
+                    :, batch_indices, :tail_len
+                ]
+            else:
+                self._index_position_ids = self._index_position_ids[
+                    batch_indices, :tail_len
+                ]
+            self._index_capacity_managed = False
+        if self._pooled_index_keys is not None:
+            self._pooled_index_keys = self._pooled_index_keys[
+                batch_indices, : self._pooled_index_offset
+            ]
 
     @property
     def indexer_nbytes(self):
@@ -510,12 +802,28 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
     step = 8192
     geometric_growth = True
 
-    def __init__(self):
+    def __init__(self, indexer_kv_dtype: str = "bf16"):
         super().__init__()
-        self._init_indexer_cache()
+        self._init_indexer_cache(indexer_kv_dtype=indexer_kv_dtype)
 
     @property
     def state(self):
+        if self.is_compact_fp8_indexer:
+            if self.keys is None:
+                return (
+                    None,
+                    None,
+                    self.compressed_index_keys,
+                    self.index_keys,
+                    self.index_position_ids,
+                )
+            return (
+                self.keys[..., : self.offset, :],
+                self.values[..., : self.offset, :],
+                self.compressed_index_keys,
+                self.index_keys,
+                self.index_position_ids,
+            )
         if self.keys is None:
             return None, None, self.index_keys, self.index_position_ids
         return (
@@ -527,6 +835,23 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
 
     @state.setter
     def state(self, value):
+        if self.is_compact_fp8_indexer and len(value) == 5:
+            (
+                self.keys,
+                self.values,
+                compressed_index_keys,
+                raw_tail_keys,
+                raw_tail_positions,
+            ) = value
+            self.offset = 0 if self.keys is None else self.keys.shape[2]
+            self._geometric_capacity_managed = False
+            self._restore_compact_indexer_state(
+                compressed_index_keys,
+                raw_tail_keys,
+                raw_tail_positions,
+                total_tokens=self.offset,
+            )
+            return
         self.keys, self.values, index_keys, index_position_ids = value
         self.offset = 0 if self.keys is None else self.keys.shape[2]
         self._geometric_capacity_managed = False
@@ -539,11 +864,38 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return n
 
     def _omlx_clone_prefix(self, length):
+        clone = (
+            type(self)()
+            if type(self) is not QSAKVCache
+            else QSAKVCache(indexer_kv_dtype=self.indexer_kv_dtype)
+        )
+        if self.is_compact_fp8_indexer:
+            keys, values, compressed, tail_keys, tail_pos = self.state
+            ratio = self._pooled_index_ratio or 4
+            tail_start = getattr(self, "_raw_tail_start", 0)
+            clone_keys = keys[..., :length, :] + 0 if keys is not None else None
+            clone_values = values[..., :length, :] + 0 if values is not None else None
+            if length >= tail_start:
+                keep_blocks = (
+                    min(self._pooled_index_offset, length // ratio)
+                    if compressed is not None
+                    else 0
+                )
+                clone_comp = compressed[:, :keep_blocks] + 0 if keep_blocks else None
+                tail_take = max(0, length - tail_start)
+                clone_tk = tail_keys[:, :tail_take] + 0 if (tail_keys is not None and tail_take) else None
+                clone_tp = tail_pos[..., :tail_take] + 0 if (tail_pos is not None and tail_take) else None
+                clone.state = (clone_keys, clone_values, clone_comp, clone_tk, clone_tp)
+            else:
+                keep_blocks = length // ratio
+                clone_comp = compressed[:, :keep_blocks] + 0 if (compressed is not None and keep_blocks) else None
+                clone.state = (clone_keys, clone_values, clone_comp, None, None)
+            clone._pooled_index_tag = self._pooled_index_tag
+            return clone
         keys, values, index_keys, positions = self.state
-        clone = type(self)()
         clone.state = (
-            keys[..., :length, :] + 0,
-            values[..., :length, :] + 0,
+            keys[..., :length, :] + 0 if keys is not None else None,
+            values[..., :length, :] + 0 if values is not None else None,
             index_keys[:, :length] + 0 if index_keys is not None else None,
             positions[..., :length] + 0 if positions is not None else None,
         )
@@ -558,7 +910,11 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         return clone
 
     def extract(self, idx):
-        cache = QSAKVCache()
+        cache = (
+            type(self)()
+            if type(self) is not QSAKVCache
+            else QSAKVCache(indexer_kv_dtype=self.indexer_kv_dtype)
+        )
         if self.keys is not None:
             cache.keys = mx.contiguous(
                 self.keys[idx : idx + 1, :, : self.offset, :]
@@ -568,36 +924,28 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
             )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
-        if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
-            if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
-                )
-            else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
-                )
-            cache._restore_indexer_state(index_keys, index_position_ids)
+        self._copy_indexer_row(cache, idx)
         return cache
 
     def filter(self, batch_indices):
         if self.keys is not None:
             self.keys = self.keys[batch_indices]
             self.values = self.values[batch_indices]
-        if self.index_keys is not None:
-            self.index_keys = self.index_keys[batch_indices]
-            if self.index_position_ids.ndim == 3:
-                self.index_position_ids = self.index_position_ids[:, batch_indices]
-            else:
-                self.index_position_ids = self.index_position_ids[batch_indices]
+        self._filter_indexer_rows(batch_indices)
+
+    def _batch_cls(self):
+        return (
+            BatchQSAFP8IndexKVCache
+            if self.is_compact_fp8_indexer
+            else BatchQSAKVCache
+        )
 
     def to_batch(self, left_padding):
         """Convert a singleton QSA cache without dropping indexer state."""
 
-        batch = BatchQSAKVCache(left_padding)
+        batch = self._batch_cls()(left_padding)
         padding = mx.array(left_padding)
-        if self.empty() and self.index_keys is None:
+        if self.empty() and self.indexer_length == 0:
             return batch
         if padding.size != 1:
             raise ValueError(
@@ -616,7 +964,9 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
                 mx.array([self.offset], dtype=mx.int32),
                 padding.astype(mx.int32),
             )
-        if self.index_keys is not None:
+        if self.is_compact_fp8_indexer:
+            batch._adopt_singleton_compact_indexer(self, pad)
+        elif self.index_keys is not None:
             index_keys = self.index_keys[:, : self.offset]
             positions = self.index_position_ids[..., : self.offset]
             if pad:
@@ -677,22 +1027,57 @@ class QSAKVCache(_QSAIndexerCache, KVCache):
         self.geometric_growth = False
         return [self.keys, self.values]
 
-    def to_quantized(self, group_size: int = 64, bits: int = 4):
-        cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
-        if self.keys is None and self.index_keys is None:
+    def to_quantized(self, group_size: int = 64, bits: int = 4, mode: str = "affine"):
+        idx_dtype = self.indexer_kv_dtype
+        q_cls = _qsa_quantized_cache_class(mode, idx_dtype)
+        if q_cls is QSANVFP4KVCache:
+            cache = QSANVFP4KVCache()
+        elif q_cls is QSAInt8FP8KVCache:
+            cache = QSAInt8FP8KVCache(group_size=group_size, bits=bits)
+        else:
+            cache = QSAQuantizedKVCache(
+                group_size=group_size, bits=bits, mode=mode, indexer_kv_dtype=idx_dtype
+            )
+        if self.keys is None and self.indexer_length == 0:
             return cache
-        base = super().to_quantized(group_size=group_size, bits=bits)
+        if mode == "nvfp4":
+            base = cache
+            if self.keys is not None:
+                base.keys = _quantize_kv_tensor(
+                    self.keys[..., : self.offset, :],
+                    group_size=group_size,
+                    bits=bits,
+                    mode=mode,
+                )
+                base.values = _quantize_kv_tensor(
+                    self.values[..., : self.offset, :],
+                    group_size=group_size,
+                    bits=bits,
+                    mode=mode,
+                )
+                base.offset = self.offset
+        else:
+            base = super().to_quantized(group_size=group_size, bits=bits)
         cache.keys = None if base.keys is None else tuple(base.keys)
         cache.values = None if base.values is None else tuple(base.values)
         cache.offset = base.offset
         cache._geometric_capacity_managed = False
-        if self.index_keys is not None:
+        if self.is_compact_fp8_indexer:
+            self._copy_indexer_row(cache, 0)
+        elif self.index_keys is not None:
             cache._restore_indexer_state(self.index_keys, self.index_position_ids)
         return cache
 
     @property
     def nbytes(self):
         return super().nbytes + self.indexer_nbytes
+
+
+class QSAFP8IndexKVCache(QSAKVCache):
+    """BF16 QSA KV cache with compact FP8 E4M3FN compressed block bank."""
+
+    def __init__(self):
+        super().__init__(indexer_kv_dtype="fp8")
 
 
 class _BatchPooledBank:
@@ -786,16 +1171,81 @@ class BatchQSAKVCache:
 
     # True while the backing buffers are wider than ``index_offset``.
     _index_capacity_managed = False
+    _compact_tail_blocks = 4
+    _compact_raw_step = 64
 
-    def __init__(self, left_padding):
+    def __init__(self, left_padding, *, indexer_kv_dtype: str = "bf16"):
+        if indexer_kv_dtype not in ("bf16", "fp8"):
+            raise ValueError(f"Unsupported QSA indexer KV dtype: {indexer_kv_dtype!r}")
         self.kv_cache = BatchKVCache(left_padding)
+        self._indexer_kv_dtype = indexer_kv_dtype
+        self._raw_tail_start = 0
         self.index_keys = None
         self.index_position_ids = None
         self.index_offset = 0
 
-    # Invariant: after a deferred ragged rollback row ``r`` holds its tokens in
-    # ``[left_padding[r], _idx - tail[r])`` of the K/V and raw indexer banks.
-    # Only the gathered batch arm reads tails; every other reader realigns first.
+    @property
+    def indexer_kv_dtype(self) -> str:
+        return getattr(self, "_indexer_kv_dtype", "bf16")
+
+    @property
+    def is_compact_fp8_indexer(self) -> bool:
+        return self.indexer_kv_dtype == "fp8"
+
+    @property
+    def indexer_length(self) -> int:
+        return self.index_offset
+
+    @property
+    def compressed_index_keys(self) -> Optional[mx.array]:
+        bank = self._pooled_bank
+        if bank is None or bank.keys is None:
+            return None
+        width = max(bank.blocks, default=0)
+        if width <= 0:
+            return None
+        return bank.keys[:, :width]
+
+    def indexer_aligned_with(self, width: int, batch: Optional[int] = None) -> bool:
+        """True when batch indexer state covers ``width`` padded columns."""
+        width = int(width)
+        if batch is None:
+            batch = int(self.left_padding.shape[0])
+        if width == 0:
+            return self.index_offset == 0
+        if self.index_offset != width:
+            return False
+        if not self.is_compact_fp8_indexer:
+            return (
+                self.index_keys is not None
+                and self.index_position_ids is not None
+                and self.index_keys.shape[0] == batch
+                and self.index_keys.shape[1] == width
+                and self.index_position_ids.shape[-1] == width
+            )
+        tail_start = getattr(self, "_raw_tail_start", 0)
+        tail_len = width - tail_start
+        if tail_len < 0:
+            return False
+        if tail_len > 0:
+            if self._index_keys is None or self._index_position_ids is None:
+                return False
+            if (
+                self._index_keys.shape[0] != batch
+                or self._index_keys.shape[1] < tail_len
+                or self._index_position_ids.shape[-1] < tail_len
+            ):
+                return False
+        if tail_start > 0:
+            paddings = self.left_padding.tolist()
+            bank = self._pooled_bank
+            for row, pad in enumerate(paddings):
+                if pad < tail_start:
+                    if bank is None or bank.keys is None or row >= len(bank.blocks):
+                        return False
+                    if pad + bank.blocks[row] * bank.ratio < tail_start:
+                        return False
+        return True
 
     def ragged_tails(self) -> Optional[list[int]]:
         """Per-row tails of a deferred ragged rollback, or None."""
@@ -808,7 +1258,8 @@ class BatchQSAKVCache:
             return
         kv = self.kv_cache
         if (
-            kv.keys is None
+            self.is_compact_fp8_indexer
+            or kv.keys is None
             or self.index_keys is None
             or self.index_offset != kv._idx
             or len(rows) != int(kv.offset.shape[0])
@@ -876,7 +1327,12 @@ class BatchQSAKVCache:
     @property
     def index_keys(self):
         keys = self._index_keys
-        if keys is None or not self._index_capacity_managed:
+        if keys is None:
+            return None
+        if self.is_compact_fp8_indexer:
+            tail_len = max(0, self.index_offset - getattr(self, "_raw_tail_start", 0))
+            return keys[:, :tail_len]
+        if not self._index_capacity_managed:
             return keys
         return keys[:, : self.index_offset]
 
@@ -884,12 +1340,18 @@ class BatchQSAKVCache:
     def index_keys(self, value):
         self._release_index_capacity()
         self._index_keys = value
+        self._raw_tail_start = 0
         self._pooled_bank = None
 
     @property
     def index_position_ids(self):
         positions = self._index_position_ids
-        if positions is None or not self._index_capacity_managed:
+        if positions is None:
+            return None
+        if self.is_compact_fp8_indexer:
+            tail_len = max(0, self.index_offset - getattr(self, "_raw_tail_start", 0))
+            return positions[..., :tail_len]
+        if not self._index_capacity_managed:
             return positions
         return positions[..., : self.index_offset]
 
@@ -908,8 +1370,13 @@ class BatchQSAKVCache:
         if not self._index_capacity_managed:
             return
         self._index_capacity_managed = False
-        self._index_keys = self._index_keys[:, : self.index_offset]
-        self._index_position_ids = self._index_position_ids[..., : self.index_offset]
+        if self.is_compact_fp8_indexer:
+            tail_len = max(0, self.index_offset - getattr(self, "_raw_tail_start", 0))
+            self._index_keys = self._index_keys[:, :tail_len]
+            self._index_position_ids = self._index_position_ids[..., :tail_len]
+        else:
+            self._index_keys = self._index_keys[:, : self.index_offset]
+            self._index_position_ids = self._index_position_ids[..., : self.index_offset]
 
     def _adopt_index_capacity(self, keys, positions, length: int) -> None:
         """Take capacity buffers whose first ``length`` columns are the bank."""
@@ -917,6 +1384,88 @@ class BatchQSAKVCache:
         self._index_position_ids = positions
         self._index_capacity_managed = True
         self.index_offset = length
+
+    def _adopt_singleton_compact_indexer(self, source: _QSAIndexerCache, pad: int) -> None:
+        """Transfer compact FP8 pooled bank and rolling raw tail from a singleton."""
+        self.index_offset = source._index_offset + pad
+        self._raw_tail_start = getattr(source, "_raw_tail_start", 0) + pad
+        tail_keys = source.index_keys
+        tail_pos = source.index_position_ids
+        if tail_keys is not None and tail_keys.shape[1] > 0:
+            self._index_keys = mx.contiguous(tail_keys)
+            self._index_position_ids = mx.contiguous(tail_pos)
+            self._index_capacity_managed = False
+        else:
+            self._index_keys = None
+            self._index_position_ids = None
+            self._index_capacity_managed = False
+        compressed = source.compressed_index_keys
+        if compressed is not None:
+            bank = _BatchPooledBank(
+                1,
+                source._pooled_index_ratio or 4,
+                source._pooled_index_tag,
+            )
+            bank.keys = mx.contiguous(compressed)
+            bank.blocks = [int(compressed.shape[1])]
+            bank.tokens = [int(source._index_offset)]
+            self._pooled_bank = bank
+        else:
+            self._pooled_bank = None
+
+    def extract_indexer_row(self, row: int, padding: int) -> QSAKVCache:
+        """Extract one row's indexer state into a fresh singleton cache."""
+        row_cache = QSAFP8IndexKVCache() if self.is_compact_fp8_indexer else QSAKVCache()
+        row_tokens = max(0, self.index_offset - padding)
+        row_cache.offset = row_tokens
+        if not self.is_compact_fp8_indexer:
+            if self.index_keys is not None:
+                row_cache.index_keys = self.index_keys[
+                    row : row + 1, padding : self.index_offset
+                ]
+                positions = self.index_position_ids
+                row_cache.index_position_ids = (
+                    positions[:, row : row + 1, padding : self.index_offset]
+                    if positions.ndim == 3
+                    else positions[row : row + 1, padding : self.index_offset]
+                )
+            return row_cache
+
+        compressed = None
+        ratio = 4
+        tag = None
+        bank = self._pooled_bank
+        if bank is not None and bank.keys is not None and bank.blocks[row] > 0:
+            n_blocks = bank.blocks[row]
+            compressed = mx.contiguous(bank.keys[row : row + 1, :n_blocks])
+            ratio = bank.ratio
+            tag = bank.tag() if bank.tag is not None else None
+        tail_col_start = max(padding, getattr(self, "_raw_tail_start", 0))
+        tail_keys = None
+        tail_pos = None
+        if self._index_keys is not None and self.index_offset > tail_col_start:
+            rel_start = tail_col_start - self._raw_tail_start
+            rel_end = self.index_offset - self._raw_tail_start
+            tail_keys = mx.contiguous(
+                self._index_keys[row : row + 1, rel_start:rel_end]
+            )
+            if self._index_position_ids.ndim == 3:
+                tail_pos = mx.contiguous(
+                    self._index_position_ids[:, row : row + 1, rel_start:rel_end]
+                )
+            else:
+                tail_pos = mx.contiguous(
+                    self._index_position_ids[row : row + 1, rel_start:rel_end]
+                )
+        row_cache._restore_compact_indexer_state(
+            compressed,
+            tail_keys,
+            tail_pos,
+            compress_ratio=ratio,
+            total_tokens=row_tokens,
+        )
+        row_cache._pooled_index_tag = tag
+        return row_cache
 
     @property
     def keys(self):
@@ -978,6 +1527,59 @@ class BatchQSAKVCache:
         return out
 
     def _append_indexer(self, keys: mx.array, position_ids: mx.array):
+        if self.is_compact_fp8_indexer:
+            length = int(keys.shape[1])
+            cached_keys = self.index_keys
+            cached_positions = self.index_position_ids
+            if cached_keys is None or cached_keys.shape[1] == 0:
+                self._index_keys = keys
+                self._index_position_ids = position_ids
+                self._index_capacity_managed = False
+                self._raw_tail_start = self.index_offset
+                self.index_offset += length
+                return self.index_keys, self.index_position_ids
+            cached_positions, position_ids = _promote_indexer_positions(
+                cached_positions, position_ids
+            )
+            used = int(cached_keys.shape[1])
+            new_used = used + length
+            if (
+                cached_keys.dtype != keys.dtype
+                or cached_positions.dtype != position_ids.dtype
+            ):
+                self._index_keys = mx.concatenate([cached_keys, keys], axis=1)
+                self._index_position_ids = mx.concatenate(
+                    [cached_positions, position_ids], axis=-1
+                )
+                self._index_capacity_managed = False
+                self.index_offset += length
+                return self.index_keys, self.index_position_ids
+            if (
+                not self._index_capacity_managed
+                or cached_positions.shape[:-1] != self._index_position_ids.shape[:-1]
+                or new_used > int(self._index_keys.shape[1])
+            ):
+                step = self._compact_raw_step
+                capacity = ((new_used + step - 1) // step) * step
+                new_keys = mx.zeros(
+                    (cached_keys.shape[0], capacity, cached_keys.shape[-1]),
+                    dtype=cached_keys.dtype,
+                )
+                new_positions = mx.zeros(
+                    (*cached_positions.shape[:-1], capacity),
+                    dtype=cached_positions.dtype,
+                )
+                if used:
+                    new_keys[:, :used] = cached_keys
+                    new_positions[..., :used] = cached_positions
+                self._index_keys = new_keys
+                self._index_position_ids = new_positions
+                self._index_capacity_managed = True
+            self._index_keys[:, used:new_used] = keys
+            self._index_position_ids[..., used:new_used] = position_ids
+            self.index_offset += length
+            return self.index_keys, self.index_position_ids
+
         cached_keys = self.index_keys
         cached_positions = self.index_position_ids
         if cached_keys is None:
@@ -1055,9 +1657,22 @@ class BatchQSAKVCache:
         pool, left-aligned per row and zero past each row's own count. Only
         blocks completed since the previous call are pooled."""
 
-        batch = int(self._index_keys.shape[0])
+        batch = len(paddings)
+        tail_start = getattr(self, "_raw_tail_start", 0)
         bank = self._pooled_bank
-        if bank is None or not bank.owned_by(batch, compress_ratio, cache_tag):
+        if (
+            bank is not None
+            and bank.tag is None
+            and len(bank.blocks) == batch
+            and bank.ratio == compress_ratio
+        ):
+            bank.tag = None if cache_tag is None else weakref.ref(cache_tag)
+        elif bank is None or not bank.owned_by(batch, compress_ratio, cache_tag):
+            if tail_start > 0:
+                raise ValueError(
+                    "Cannot rebuild compact FP8 batch pooled bank after raw "
+                    "history eviction"
+                )
             bank = self._pooled_bank = _BatchPooledBank(batch, compress_ratio, cache_tag)
         positions = self.index_position_ids
         tails = self.ragged_tails() or [0] * batch
@@ -1076,17 +1691,25 @@ class BatchQSAKVCache:
                 continue
             begin = padding + start * compress_ratio
             end = padding + complete * compress_ratio
+            if begin < tail_start or self._index_keys is None or positions is None:
+                raise ValueError(
+                    "Batch QSA pooled keys require raw indexer state for unpooled blocks"
+                )
+            rel_begin = begin - tail_start
+            rel_end = end - tail_start
             pooled = pool_completed_index_keys(
-                self.index_keys[row : row + 1, begin:end],
+                self._index_keys[row : row + 1, rel_begin:rel_end],
                 (
-                    positions[:, row : row + 1, begin:end]
+                    positions[:, row : row + 1, rel_begin:rel_end]
                     if positions.ndim == 3
-                    else positions[row : row + 1, begin:end]
+                    else positions[row : row + 1, rel_begin:rel_end]
                 ),
                 compress_ratio=compress_ratio,
                 index_key_norm=index_key_norm,
                 apply_index_rope=apply_index_rope,
             )
+            if self.is_compact_fp8_indexer:
+                pooled = mx.to_fp8(pooled)
             capacity = 0 if bank.keys is None else int(bank.keys.shape[1])
             if complete > capacity:
                 step = self.pooled_bank_step
@@ -1098,9 +1721,43 @@ class BatchQSAKVCache:
                     grown[:, :capacity] = bank.keys
                 bank.keys = grown
             bank.keys[row : row + 1, start:complete] = pooled
+
+        if (
+            self.is_compact_fp8_indexer
+            and self._index_keys is not None
+            and not getattr(self, "_pending_right_padding", None)
+            and rows is None
+        ):
+            min_keep = min(
+                paddings[r]
+                + max(0, (bank.blocks[r] - self._compact_tail_blocks) * compress_ratio)
+                for r in range(batch)
+            )
+            if min_keep > tail_start:
+                rel_keep = min_keep - tail_start
+                rel_end = self.index_offset - tail_start
+                if rel_end > rel_keep:
+                    self._index_keys = mx.contiguous(
+                        self._index_keys[:, rel_keep:rel_end]
+                    )
+                    self._index_position_ids = mx.contiguous(
+                        self._index_position_ids[..., rel_keep:rel_end]
+                    )
+                    self._index_capacity_managed = False
+                else:
+                    self._index_keys = None
+                    self._index_position_ids = None
+                    self._index_capacity_managed = False
+                self._raw_tail_start = min_keep
+
         if bank.keys is None:
+            if self._index_keys is None:
+                raise ValueError("Batch QSA pooled keys require raw or restored state")
+            empty_dtype = (
+                mx.uint8 if self.is_compact_fp8_indexer else self._index_keys.dtype
+            )
             return mx.zeros(
-                (batch, 0, self._index_keys.shape[-1]), dtype=self._index_keys.dtype
+                (batch, 0, self._index_keys.shape[-1]), dtype=empty_dtype
             )
         return bank.keys[:, :needed]
 
@@ -1139,7 +1796,49 @@ class BatchQSAKVCache:
                     self._pooled_bank.drop_tail(row, tokens)
         right_padding = getattr(self.kv_cache, "_right_padding", None)
         self.kv_cache.finalize()
-        if right_padding is None or self.index_keys is None:
+        if right_padding is None or self._index_keys is None:
+            return
+        if self.is_compact_fp8_indexer:
+            tail_len = max(0, self.index_offset - getattr(self, "_raw_tail_start", 0))
+            max_shift = max(right_padding.tolist())
+            if tail_len <= 0 or max_shift <= 0:
+                return
+            eff_shift = min(max_shift, tail_len)
+            self._index_keys = _roll_logical_prefix(
+                self._index_keys, right_padding, tail_len, axis=1, max_shift=eff_shift
+            )
+            if self._index_position_ids.ndim == 3:
+                self._index_position_ids = _roll_logical_prefix(
+                    self._index_position_ids,
+                    right_padding[None],
+                    tail_len,
+                    axis=2,
+                    max_shift=eff_shift,
+                )
+            else:
+                self._index_position_ids = _roll_logical_prefix(
+                    self._index_position_ids,
+                    right_padding,
+                    tail_len,
+                    axis=1,
+                    max_shift=eff_shift,
+                )
+            if self._raw_tail_start > 0:
+                new_start = min(self.index_offset, self._raw_tail_start + max_shift)
+                drop_cols = new_start - self._raw_tail_start
+                if drop_cols >= tail_len:
+                    self._index_keys = None
+                    self._index_position_ids = None
+                    self._index_capacity_managed = False
+                elif drop_cols > 0:
+                    self._index_keys = mx.contiguous(
+                        self._index_keys[:, drop_cols:tail_len]
+                    )
+                    self._index_position_ids = mx.contiguous(
+                        self._index_position_ids[..., drop_cols:tail_len]
+                    )
+                    self._index_capacity_managed = False
+                self._raw_tail_start = new_start
             return
         # Rolling the right padding into the left keeps each row's content in
         # place relative to its first real token, so the bank stays.
@@ -1154,13 +1853,46 @@ class BatchQSAKVCache:
         self.kv_cache.filter(batch_indices)
         # The KV bank drops the common left padding in place or by compacting.
         min_left = width_before - self.kv_cache._idx
-        if self.index_keys is None:
-            return
         kept = (
             batch_indices.tolist()
             if isinstance(batch_indices, mx.array)
             else list(batch_indices)
         )
+        if self.is_compact_fp8_indexer:
+            tail_start = getattr(self, "_raw_tail_start", 0)
+            old_offset = self.index_offset
+            self.index_offset = max(0, old_offset - min_left)
+            if self._index_keys is not None:
+                tail_len = max(0, old_offset - tail_start)
+                if min_left <= tail_start:
+                    self._raw_tail_start = tail_start - min_left
+                    drop = 0
+                else:
+                    drop = min(tail_len, min_left - tail_start)
+                    self._raw_tail_start = 0
+                new_len = tail_len - drop
+                if new_len > 0:
+                    idx_arr = mx.array(kept, dtype=mx.int32)
+                    self._index_keys = mx.contiguous(
+                        self._index_keys[idx_arr, drop:tail_len]
+                    )
+                    if self._index_position_ids.ndim == 3:
+                        self._index_position_ids = mx.contiguous(
+                            self._index_position_ids[:, idx_arr, drop:tail_len]
+                        )
+                    else:
+                        self._index_position_ids = mx.contiguous(
+                            self._index_position_ids[idx_arr, drop:tail_len]
+                        )
+                else:
+                    self._index_keys = None
+                    self._index_position_ids = None
+                self._index_capacity_managed = False
+            if self._pooled_bank is not None:
+                self._pooled_bank = self._pooled_bank.select(kept)
+            return
+        if self.index_keys is None:
+            return
         keys, positions = self.index_keys, self.index_position_ids
         width = self.index_offset
         length = width - min_left
@@ -1239,11 +1971,203 @@ class BatchQSAKVCache:
             )
         return keys, positions
 
+    @staticmethod
+    def _merge_compact_indexers(out: "BatchQSAKVCache", rows: list, target: int) -> None:
+        """Populate ``out``'s compact FP8 pooled bank and rolling raw tail from ``rows``."""
+        batch = len(rows)
+        comp_sample = next(
+            (r for r in rows if r.compressed_index_keys is not None), None
+        )
+        if comp_sample is not None:
+            ratio = comp_sample._pooled_index_ratio or 4
+            tag = comp_sample._pooled_index_tag
+            sample_arr = comp_sample.compressed_index_keys
+            max_blocks = max(int(r._pooled_index_offset) for r in rows)
+            bank = _BatchPooledBank(batch, ratio, tag)
+            bank.blocks = [int(r._pooled_index_offset) for r in rows]
+            bank.tokens = [int(r.offset) for r in rows]
+            parts = []
+            for r in rows:
+                comp = r.compressed_index_keys
+                if comp is None:
+                    part = mx.zeros(
+                        (1, max_blocks, sample_arr.shape[-1]), dtype=sample_arr.dtype
+                    )
+                elif comp.shape[1] < max_blocks:
+                    part = mx.pad(
+                        comp, [(0, 0), (0, max_blocks - comp.shape[1]), (0, 0)]
+                    )
+                else:
+                    part = comp
+                parts.append(part)
+            bank.keys = mx.concatenate(parts, axis=0)
+            out._pooled_bank = bank
+        else:
+            out._pooled_bank = None
+
+        tail_rows = [
+            (r, target - int(r.offset))
+            for r in rows
+            if r.index_keys is not None and r.index_keys.shape[1] > 0
+        ]
+        if not tail_rows:
+            out._index_keys = None
+            out._index_position_ids = None
+            out._raw_tail_start = target
+            out.index_offset = target
+            out._index_capacity_managed = False
+            return
+
+        raw_tail_start = min(
+            pad + getattr(r, "_raw_tail_start", 0) for r, pad in tail_rows
+        )
+        tail_w = target - raw_tail_start
+        sample_k = tail_rows[0][0].index_keys
+        widest_pos = tail_rows[0][0].index_position_ids
+        for r, _ in tail_rows:
+            if r.index_position_ids.ndim > widest_pos.ndim:
+                widest_pos = r.index_position_ids
+
+        k_parts = []
+        p_parts = []
+        for r in rows:
+            rk = r.index_keys
+            rp = r.index_position_ids
+            if rk is None or rk.shape[1] == 0:
+                k_parts.append(
+                    mx.zeros((1, tail_w, sample_k.shape[-1]), dtype=sample_k.dtype)
+                )
+                if widest_pos.ndim == 3:
+                    p_parts.append(
+                        mx.zeros((widest_pos.shape[0], 1, tail_w), dtype=widest_pos.dtype)
+                    )
+                else:
+                    p_parts.append(mx.zeros((1, tail_w), dtype=widest_pos.dtype))
+            else:
+                left = tail_w - int(rk.shape[1])
+                if widest_pos.ndim == 3 and rp.ndim == 2:
+                    rp = mx.broadcast_to(rp[None], (widest_pos.shape[0], *rp.shape))
+                if left > 0:
+                    rk = mx.pad(rk, [(0, 0), (left, 0), (0, 0)])
+                    rp = mx.pad(
+                        rp,
+                        (
+                            [(0, 0), (0, 0), (left, 0)]
+                            if rp.ndim == 3
+                            else [(0, 0), (left, 0)]
+                        ),
+                    )
+                k_parts.append(rk)
+                p_parts.append(rp)
+        position_axis = 1 if widest_pos.ndim == 3 else 0
+        out._index_keys = mx.concatenate(k_parts, axis=0)
+        out._index_position_ids = mx.concatenate(p_parts, axis=position_axis)
+        out._raw_tail_start = raw_tail_start
+        out.index_offset = target
+        out._index_capacity_managed = False
+
+    def _extend_compact_indexer(self, other: "BatchQSAKVCache") -> None:
+        for cache in (self, other):
+            if not cache.indexer_aligned_with(cache.kv_cache.size()):
+                raise ValueError(
+                    "QSA extend requires aligned KV and compact FP8 indexer state, got "
+                    f"kv={cache.kv_cache.size()} and indexer={cache.index_offset}"
+                )
+        self_rows = int(self.left_padding.shape[0])
+        other_rows = int(other.left_padding.shape[0])
+        self_width = self.index_offset
+        other_width = other.index_offset
+        target = max(self_width, other_width)
+        self_shift = target - self_width
+        other_shift = target - other_width
+
+        self_tail_k = self.index_keys
+        self_tail_p = self.index_position_ids
+        other_tail_k = other.index_keys
+        other_tail_p = other.index_position_ids
+        self_has_tail = self_tail_k is not None and self_tail_k.shape[1] > 0
+        other_has_tail = other_tail_k is not None and other_tail_k.shape[1] > 0
+
+        self.kv_cache.extend(other.kv_cache)
+
+        if self._pooled_bank is not None:
+            self._pooled_bank = self._pooled_bank.join(other._pooled_bank, other_rows)
+        elif other._pooled_bank is not None:
+            empty_self = _BatchPooledBank(
+                self_rows,
+                other._pooled_bank.ratio,
+                other._pooled_bank.tag() if other._pooled_bank.tag is not None else None,
+            )
+            self._pooled_bank = empty_self.join(other._pooled_bank, other_rows)
+
+        if not self_has_tail and not other_has_tail:
+            self._index_keys = None
+            self._index_position_ids = None
+            self._raw_tail_start = target
+            self.index_offset = target
+            self._index_capacity_managed = False
+            return
+
+        starts = []
+        if self_has_tail:
+            starts.append(self_shift + getattr(self, "_raw_tail_start", 0))
+        if other_has_tail:
+            starts.append(other_shift + getattr(other, "_raw_tail_start", 0))
+        new_raw_tail_start = min(starts)
+        tail_w = target - new_raw_tail_start
+
+        sample_k = self_tail_k if self_has_tail else other_tail_k
+        if self_has_tail and other_has_tail:
+            widest_pos = (
+                other_tail_p if self_tail_p.ndim < other_tail_p.ndim else self_tail_p
+            )
+        else:
+            widest_pos = self_tail_p if self_has_tail else other_tail_p
+
+        def _pad_side(tail_k, tail_p, has_tail, rows_n):
+            if not has_tail:
+                k_out = mx.zeros((rows_n, tail_w, sample_k.shape[-1]), dtype=sample_k.dtype)
+                if widest_pos.ndim == 3:
+                    p_out = mx.zeros(
+                        (widest_pos.shape[0], rows_n, tail_w), dtype=widest_pos.dtype
+                    )
+                else:
+                    p_out = mx.zeros((rows_n, tail_w), dtype=widest_pos.dtype)
+                return k_out, p_out
+            left = tail_w - int(tail_k.shape[1])
+            if widest_pos.ndim == 3 and tail_p.ndim == 2:
+                tail_p = mx.broadcast_to(tail_p[None], (widest_pos.shape[0], *tail_p.shape))
+            if left > 0:
+                tail_k = mx.pad(tail_k, [(0, 0), (left, 0), (0, 0)])
+                tail_p = mx.pad(
+                    tail_p,
+                    [(0, 0), (0, 0), (left, 0)]
+                    if tail_p.ndim == 3
+                    else [(0, 0), (left, 0)],
+                )
+            return tail_k, tail_p
+
+        lk, lp = _pad_side(self_tail_k, self_tail_p, self_has_tail, self_rows)
+        rk, rp = _pad_side(other_tail_k, other_tail_p, other_has_tail, other_rows)
+        position_axis = 1 if widest_pos.ndim == 3 else 0
+        self._index_keys = mx.concatenate([lk, rk], axis=0)
+        self._index_position_ids = mx.concatenate([lp, rp], axis=position_axis)
+        self._raw_tail_start = new_raw_tail_start
+        self.index_offset = target
+        self._index_capacity_managed = False
+
     def extend(self, other):
         if not isinstance(other, BatchQSAKVCache):
             raise TypeError(f"Cannot extend BatchQSAKVCache with {type(other)}")
+        if self.indexer_kv_dtype != other.indexer_kv_dtype:
+            raise ValueError(
+                "Cannot extend QSA batch caches with mismatched indexer_kv_dtype"
+            )
         self.realign_tails()
         other.realign_tails()
+        if self.is_compact_fp8_indexer:
+            self._extend_compact_indexer(other)
+            return
 
         for cache in (self, other):
             if (cache.index_keys is None) != (cache.index_position_ids is None):
@@ -1320,7 +2244,7 @@ class BatchQSAKVCache:
             )
 
     def _new_row_cache(self):
-        return QSAKVCache()
+        return QSAFP8IndexKVCache() if self.is_compact_fp8_indexer else QSAKVCache()
 
     def extract(self, idx):
         self.realign_tails()
@@ -1330,8 +2254,22 @@ class BatchQSAKVCache:
         # Caller-sized copy, as in QSAKVCache.extract: its first append rounds
         # to one step instead of doubling the row.
         cache._geometric_capacity_managed = False
+        padding = int(self.left_padding[idx].item())
+        if self.is_compact_fp8_indexer:
+            if padding >= self.index_offset and cache.keys is None:
+                return cache
+            row_idx_cache = self.extract_indexer_row(idx, padding)
+            cache._pooled_index_keys = row_idx_cache._pooled_index_keys
+            cache._pooled_index_offset = row_idx_cache._pooled_index_offset
+            cache._pooled_index_ratio = row_idx_cache._pooled_index_ratio
+            cache._pooled_index_tag = row_idx_cache._pooled_index_tag
+            cache._raw_tail_start = row_idx_cache._raw_tail_start
+            cache._index_offset = row_idx_cache._index_offset
+            cache._index_keys = row_idx_cache._index_keys
+            cache._index_position_ids = row_idx_cache._index_position_ids
+            cache._index_capacity_managed = False
+            return cache
         if self.index_keys is not None:
-            padding = int(self.left_padding[idx].item())
             if padding >= self.index_offset and cache.keys is None:
                 return cache
             cache.index_keys = mx.contiguous(
@@ -1355,21 +2293,40 @@ class BatchQSAKVCache:
 
     @classmethod
     def _empty_row_for(cls, cache):
-        return QSAKVCache()
+        return (
+            QSAFP8IndexKVCache()
+            if getattr(cache, "is_compact_fp8_indexer", False)
+            else QSAKVCache()
+        )
 
     @classmethod
     def _build_merged_batch(cls, rows):
-        return cls([0] * len(rows)), BatchKVCache.merge(rows)
+        idx_dtype = getattr(rows[0], "indexer_kv_dtype", "bf16")
+        out_cls = BatchQSAFP8IndexKVCache if idx_dtype == "fp8" else cls
+        return out_cls([0] * len(rows)), BatchKVCache.merge(rows)
 
     @classmethod
     def merge(cls, caches):
         row_type = cls._row_cache_type()
         rows = []
+        indexer_kv_dtype = None
         for cache in caches:
-            if isinstance(cache, cls):
+            if isinstance(cache, BatchQSAKVCache) and (
+                cls is not BatchQSAKVCache
+                or not isinstance(cache, BatchQSAQuantizedKVCache)
+            ):
+                if not isinstance(cache, cls) and cls is not BatchQSAKVCache:
+                    raise TypeError(f"Cannot merge QSA cache with {type(cache)}")
+                c_idx = cache.indexer_kv_dtype
+                if indexer_kv_dtype is None:
+                    indexer_kv_dtype = c_idx
+                elif c_idx != indexer_kv_dtype:
+                    raise ValueError(
+                        "Cannot merge QSA caches with mismatched indexer_kv_dtype"
+                    )
                 batch_size = int(cache.offset.shape[0])
                 if cache.kv_cache.keys is None:
-                    if cache.index_keys is not None:
+                    if cache.indexer_length:
                         raise ValueError(
                             "Cannot merge a QSA batch with indexer state but no KV state"
                         )
@@ -1377,6 +2334,13 @@ class BatchQSAKVCache:
                 else:
                     rows.extend(cache.extract(idx) for idx in range(batch_size))
             elif isinstance(cache, row_type):
+                c_idx = cache.indexer_kv_dtype
+                if indexer_kv_dtype is None:
+                    indexer_kv_dtype = c_idx
+                elif c_idx != indexer_kv_dtype:
+                    raise ValueError(
+                        "Cannot merge QSA caches with mismatched indexer_kv_dtype"
+                    )
                 rows.append(cache)
             else:
                 raise TypeError(f"Cannot merge QSA cache with {type(cache)}")
@@ -1402,6 +2366,15 @@ class BatchQSAKVCache:
             elif kv_length > kv_cap:
                 raise ValueError("QSA cache offset exceeds its KV storage")
 
+            if indexer_kv_dtype == "fp8":
+                if not row.indexer_aligned_with(kv_length):
+                    raise ValueError(
+                        "QSA merge requires aligned KV and compact FP8 indexer lengths, got "
+                        f"kv={kv_length} and indexer={row.indexer_length}"
+                    )
+                lengths.append(kv_length)
+                continue
+
             if (row.index_keys is None) != (row.index_position_ids is None):
                 raise ValueError("QSA raw keys and positions must be merged together")
             index_length = 0 if row.index_keys is None else row.index_keys.shape[1]
@@ -1418,6 +2391,10 @@ class BatchQSAKVCache:
             lengths.append(index_length)
 
         out, out.kv_cache = cls._build_merged_batch(rows)
+        if indexer_kv_dtype == "fp8":
+            target = out.kv_cache.size()
+            cls._merge_compact_indexers(out, rows, target)
+            return out
         sample = next((row for row in rows if row.index_keys is not None), None)
         if sample is None:
             return out
@@ -1470,7 +2447,40 @@ class BatchQSAKVCache:
         return trimmed
 
     def _cut_index_width(self, n: int) -> None:
-        self.index_offset = max(0, self.index_offset - n)
+        new_offset = max(0, self.index_offset - n)
+        if self.is_compact_fp8_indexer:
+            tail_start = getattr(self, "_raw_tail_start", 0)
+            if new_offset >= tail_start:
+                self.index_offset = new_offset
+                if n and self._index_keys is not None and not self._index_capacity_managed:
+                    tail_len = new_offset - tail_start
+                    self._index_keys = self._index_keys[:, :tail_len]
+                    self._index_position_ids = self._index_position_ids[..., :tail_len]
+            elif new_offset == 0:
+                self.index_offset = 0
+                self._raw_tail_start = 0
+                self._index_keys = None
+                self._index_position_ids = None
+                self._index_capacity_managed = False
+            else:
+                ratio = self._pooled_bank.ratio if self._pooled_bank is not None else 4
+                paddings = self.left_padding.tolist()
+                if any(
+                    (new_offset - pad) % ratio != 0
+                    for pad in paddings
+                    if new_offset > pad
+                ):
+                    raise ValueError(
+                        "Cannot trim compact FP8 batch QSA indexer to unaligned "
+                        f"offset {new_offset} below rolling raw tail start {tail_start}"
+                    )
+                self.index_offset = new_offset
+                self._raw_tail_start = new_offset
+                self._index_keys = None
+                self._index_position_ids = None
+                self._index_capacity_managed = False
+            return
+        self.index_offset = new_offset
         # Cut an exact-width bank like the singleton trim, or stale draft columns
         # desync the indexer from the KV. A capacity buffer is read via index_offset.
         if n and self._index_keys is not None and not self._index_capacity_managed:
@@ -1482,6 +2492,13 @@ class BatchQSAKVCache:
     @property
     def state(self):
         self.realign_tails()
+        if self.is_compact_fp8_indexer:
+            return (
+                self.kv_cache.state,
+                self.compressed_index_keys,
+                self.index_keys,
+                self.index_position_ids,
+            )
         return (
             self.kv_cache.state,
             (
@@ -1498,6 +2515,31 @@ class BatchQSAKVCache:
 
     @state.setter
     def state(self, value):
+        if self.is_compact_fp8_indexer and len(value) == 4:
+            kv_state, compressed_index_keys, tail_keys, tail_positions = value
+            self.kv_cache.__dict__.pop(_deferred.TAIL, None)
+            self.kv_cache.state = kv_state
+            width = self.kv_cache.size()
+            self.index_offset = width
+            tail_len = 0 if tail_keys is None else int(tail_keys.shape[1])
+            self._raw_tail_start = max(0, width - tail_len)
+            self._index_keys = tail_keys
+            self._index_position_ids = tail_positions
+            self._index_capacity_managed = False
+            if compressed_index_keys is not None:
+                paddings = self.left_padding.tolist()
+                batch = len(paddings)
+                bank = _BatchPooledBank(batch, 4, None)
+                bank.keys = compressed_index_keys
+                bank.tokens = [max(0, width - pad) for pad in paddings]
+                bank.blocks = [
+                    min(int(compressed_index_keys.shape[1]), tok // 4)
+                    for tok in bank.tokens
+                ]
+                self._pooled_bank = bank
+            else:
+                self._pooled_bank = None
+            return
         kv_state, self.index_keys, self.index_position_ids = value
         self.kv_cache.__dict__.pop(_deferred.TAIL, None)
         self.kv_cache.state = kv_state
@@ -1513,6 +2555,29 @@ class BatchQSAKVCache:
         return self.kv_cache.nbytes + extra
 
 
+class BatchQSAFP8IndexKVCache(BatchQSAKVCache):
+    """Batched BF16 QSA KV cache with compact FP8 E4M3FN indexer block bank."""
+
+    def __init__(self, left_padding):
+        super().__init__(left_padding, indexer_kv_dtype="fp8")
+
+
+def _qsa_quantized_cache_class(
+    mode: str, indexer_kv_dtype: str
+) -> type["QSAQuantizedKVCache"]:
+    if indexer_kv_dtype == "fp8":
+        return QSANVFP4KVCache if mode == "nvfp4" else QSAInt8FP8KVCache
+    return QSAQuantizedKVCache
+
+
+def _batch_qsa_quantized_cache_class(
+    mode: str, indexer_kv_dtype: str
+) -> type["BatchQSAQuantizedKVCache"]:
+    if indexer_kv_dtype == "fp8":
+        return BatchQSANVFP4KVCache if mode == "nvfp4" else BatchQSAInt8FP8KVCache
+    return BatchQSAQuantizedKVCache
+
+
 class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     """Uniformly quantized QSA cache that retains float indexer state."""
 
@@ -1520,18 +2585,40 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
     step = 8192
     geometric_growth = True
 
-    def __init__(self, group_size: int = 64, bits: int = 8):
-        super().__init__(group_size=group_size, bits=bits)
-        self._init_indexer_cache()
+    def __init__(
+        self,
+        group_size: int = 64,
+        bits: int = 8,
+        *,
+        mode: str = "affine",
+        indexer_kv_dtype: str = "bf16",
+    ):
+        super().__init__(group_size=group_size, bits=bits, mode=mode)
+        self._init_indexer_cache(indexer_kv_dtype=indexer_kv_dtype)
+
+    def _batch_cls(self):
+        return _batch_qsa_quantized_cache_class(self.mode, self.indexer_kv_dtype)
 
     def to_batch(self, left_padding):
         """Convert a singleton quantized QSA cache without dropping indexer state."""
 
-        batch = BatchQSAQuantizedKVCache(
-            left_padding, group_size=self.group_size, bits=self.bits
-        )
+        batch_cls = self._batch_cls()
+        if batch_cls is BatchQSAQuantizedKVCache:
+            batch = BatchQSAQuantizedKVCache(
+                left_padding,
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+                indexer_kv_dtype=self.indexer_kv_dtype,
+            )
+        elif batch_cls is BatchQSAInt8FP8KVCache:
+            batch = BatchQSAInt8FP8KVCache(
+                left_padding, group_size=self.group_size, bits=self.bits
+            )
+        else:
+            batch = batch_cls(left_padding)
         padding = mx.array(left_padding)
-        if self.empty() and self.index_keys is None:
+        if self.empty() and self.indexer_length == 0:
             return batch
         if padding.size != 1:
             raise ValueError(
@@ -1551,7 +2638,9 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
                 mx.array([self.offset], dtype=mx.int32),
                 padding.astype(mx.int32),
             )
-        if self.index_keys is not None:
+        if self.is_compact_fp8_indexer:
+            batch._adopt_singleton_compact_indexer(self, pad)
+        elif self.index_keys is not None:
             ik = self.index_keys[:, : self.offset]
             pos = self.index_position_ids[..., : self.offset]
             if pad:
@@ -1616,10 +2705,35 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             keys, values = None, None
         else:
             keys, values = super().state
+        if self.is_compact_fp8_indexer:
+            return (
+                keys,
+                values,
+                self.compressed_index_keys,
+                self.index_keys,
+                self.index_position_ids,
+            )
         return keys, values, self.index_keys, self.index_position_ids
 
     @state.setter
     def state(self, value):
+        if self.is_compact_fp8_indexer and len(value) == 5:
+            (
+                self.keys,
+                self.values,
+                compressed_index_keys,
+                raw_tail_keys,
+                raw_tail_positions,
+            ) = value
+            self.offset = 0 if self.keys is None else self.keys[0].shape[2]
+            self._geometric_capacity_managed = False
+            self._restore_compact_indexer_state(
+                compressed_index_keys,
+                raw_tail_keys,
+                raw_tail_positions,
+                total_tokens=self.offset,
+            )
+            return
         self.keys, self.values, index_keys, index_position_ids = value
         self.offset = 0 if self.keys is None else self.keys[0].shape[2]
         self._geometric_capacity_managed = False
@@ -1632,8 +2746,42 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
         return n
 
     def _omlx_clone_prefix(self, length):
+        cls = _qsa_quantized_cache_class(self.mode, self.indexer_kv_dtype)
+        if cls is QSAQuantizedKVCache:
+            clone = QSAQuantizedKVCache(
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+                indexer_kv_dtype=self.indexer_kv_dtype,
+            )
+        elif cls is QSAInt8FP8KVCache:
+            clone = QSAInt8FP8KVCache(group_size=self.group_size, bits=self.bits)
+        else:
+            clone = cls()
+        if self.is_compact_fp8_indexer:
+            keys, values, compressed, tail_keys, tail_pos = self.state
+            ratio = self._pooled_index_ratio or 4
+            tail_start = getattr(self, "_raw_tail_start", 0)
+            clone_keys = None if keys is None else tuple(p[..., :length, :] + 0 for p in keys)
+            clone_values = None if values is None else tuple(p[..., :length, :] + 0 for p in values)
+            if length >= tail_start:
+                keep_blocks = (
+                    min(self._pooled_index_offset, length // ratio)
+                    if compressed is not None
+                    else 0
+                )
+                clone_comp = compressed[:, :keep_blocks] + 0 if keep_blocks else None
+                tail_take = max(0, length - tail_start)
+                clone_tk = tail_keys[:, :tail_take] + 0 if (tail_keys is not None and tail_take) else None
+                clone_tp = tail_pos[..., :tail_take] + 0 if (tail_pos is not None and tail_take) else None
+                clone.state = (clone_keys, clone_values, clone_comp, clone_tk, clone_tp)
+            else:
+                keep_blocks = length // ratio
+                clone_comp = compressed[:, :keep_blocks] + 0 if (compressed is not None and keep_blocks) else None
+                clone.state = (clone_keys, clone_values, clone_comp, None, None)
+            clone._pooled_index_tag = self._pooled_index_tag
+            return clone
         keys, values, index_keys, positions = self.state
-        clone = type(self)(group_size=self.group_size, bits=self.bits)
         clone.state = (
             None if keys is None else tuple(p[..., :length, :] + 0 for p in keys),
             None if values is None else tuple(p[..., :length, :] + 0 for p in values),
@@ -1651,7 +2799,18 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
         return clone
 
     def extract(self, idx):
-        cache = QSAQuantizedKVCache(self.group_size, self.bits)
+        cls = _qsa_quantized_cache_class(self.mode, self.indexer_kv_dtype)
+        if cls is QSAQuantizedKVCache:
+            cache = QSAQuantizedKVCache(
+                self.group_size,
+                self.bits,
+                mode=self.mode,
+                indexer_kv_dtype=self.indexer_kv_dtype,
+            )
+        elif cls is QSAInt8FP8KVCache:
+            cache = QSAInt8FP8KVCache(group_size=self.group_size, bits=self.bits)
+        else:
+            cache = cls()
         if self.keys is not None:
             cache.keys = tuple(
                 mx.contiguous(x[idx : idx + 1, :, : self.offset, :])
@@ -1663,29 +2822,14 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
             )
             cache.offset = self.offset
             cache._geometric_capacity_managed = False
-        if self.index_keys is not None:
-            index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
-            if self.index_position_ids.ndim == 3:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[:, idx : idx + 1]
-                )
-            else:
-                index_position_ids = mx.contiguous(
-                    self.index_position_ids[idx : idx + 1]
-                )
-            cache._restore_indexer_state(index_keys, index_position_ids)
+        self._copy_indexer_row(cache, idx)
         return cache
 
     def filter(self, batch_indices):
         if self.keys is not None:
             self.keys = tuple(x[batch_indices] for x in self.keys)
             self.values = tuple(x[batch_indices] for x in self.values)
-        if self.index_keys is not None:
-            self.index_keys = self.index_keys[batch_indices]
-            if self.index_position_ids.ndim == 3:
-                self.index_position_ids = self.index_position_ids[:, batch_indices]
-            else:
-                self.index_position_ids = self.index_position_ids[batch_indices]
+        self._filter_indexer_rows(batch_indices)
 
     @property
     def nbytes(self):
@@ -1693,15 +2837,51 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
         return size + self.indexer_nbytes
 
 
+class QSANVFP4KVCache(QSAQuantizedKVCache):
+    """QAT NVFP4 (g16, E2M1 + E4M3FN scales) QSA KV cache with compact FP8 indexer."""
+
+    def __init__(self):
+        super().__init__(
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+            indexer_kv_dtype="fp8",
+        )
+
+
+class QSAInt8FP8KVCache(QSAQuantizedKVCache):
+    """Affine INT8/INT4 (g64) QSA KV cache with compact FP8 indexer."""
+
+    def __init__(self, group_size: int = 64, bits: int = 8):
+        super().__init__(
+            group_size=group_size,
+            bits=bits,
+            mode="affine",
+            indexer_kv_dtype="fp8",
+        )
+
+
 class BatchQSAQuantizedKVCache(BatchQSAKVCache):
-    """Batch quantized QSA cache keeping float indexer state aligned."""
+    """Batch quantized QSA cache keeping float or compact FP8 indexer aligned."""
 
     _omlx_mtp_verify_attention_cache = False
 
-    def __init__(self, left_padding, group_size: int = 64, bits: int = 8):
+    def __init__(
+        self,
+        left_padding,
+        group_size: int = 64,
+        bits: int = 8,
+        *,
+        mode: str = "affine",
+        indexer_kv_dtype: str = "bf16",
+    ):
+        if indexer_kv_dtype not in ("bf16", "fp8"):
+            raise ValueError(f"Unsupported QSA indexer KV dtype: {indexer_kv_dtype!r}")
         self.kv_cache = BatchQuantizedKVCache(
-            left_padding, group_size=group_size, bits=bits
+            left_padding, group_size=group_size, bits=bits, mode=mode
         )
+        self._indexer_kv_dtype = indexer_kv_dtype
+        self._raw_tail_start = 0
         self.index_keys = None
         self.index_position_ids = None
         self.index_offset = 0
@@ -1714,21 +2894,40 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
     def bits(self) -> int:
         return self.kv_cache.bits
 
+    @property
+    def mode(self) -> str:
+        return getattr(self.kv_cache, "mode", "affine")
+
     def extend(self, other):
         if not isinstance(other, BatchQSAQuantizedKVCache):
             raise TypeError(
                 f"Cannot extend BatchQSAQuantizedKVCache with {type(other)}"
             )
-        if self.group_size != other.group_size or self.bits != other.bits:
+        if (
+            self.group_size != other.group_size
+            or self.bits != other.bits
+            or self.mode != other.mode
+            or self.indexer_kv_dtype != other.indexer_kv_dtype
+        ):
             raise ValueError(
                 "Cannot extend BatchQSAQuantizedKVCache with mixed quantization: "
-                f"({self.group_size}, {self.bits}) vs "
-                f"({other.group_size}, {other.bits})"
+                f"({self.group_size}, {self.bits}, {self.mode}, {self.indexer_kv_dtype}) vs "
+                f"({other.group_size}, {other.bits}, {other.mode}, {other.indexer_kv_dtype})"
             )
         super().extend(other)
 
     def _new_row_cache(self):
-        return QSAQuantizedKVCache(group_size=self.group_size, bits=self.bits)
+        cls = _qsa_quantized_cache_class(self.mode, self.indexer_kv_dtype)
+        if cls is QSAQuantizedKVCache:
+            return QSAQuantizedKVCache(
+                group_size=self.group_size,
+                bits=self.bits,
+                mode=self.mode,
+                indexer_kv_dtype=self.indexer_kv_dtype,
+            )
+        if cls is QSAInt8FP8KVCache:
+            return QSAInt8FP8KVCache(group_size=self.group_size, bits=self.bits)
+        return cls()
 
     def trim_right(self, right_padding) -> None:
         rows = [int(value) for value in right_padding]
@@ -1742,12 +2941,75 @@ class BatchQSAQuantizedKVCache(BatchQSAKVCache):
 
     @classmethod
     def _empty_row_for(cls, cache):
-        return QSAQuantizedKVCache(group_size=cache.group_size, bits=cache.bits)
+        mode = getattr(cache, "mode", "affine")
+        idx_dtype = getattr(cache, "indexer_kv_dtype", "bf16")
+        s_cls = _qsa_quantized_cache_class(mode, idx_dtype)
+        if s_cls is QSAQuantizedKVCache:
+            return QSAQuantizedKVCache(
+                group_size=cache.group_size,
+                bits=cache.bits,
+                mode=mode,
+                indexer_kv_dtype=idx_dtype,
+            )
+        if s_cls is QSAInt8FP8KVCache:
+            return QSAInt8FP8KVCache(group_size=cache.group_size, bits=cache.bits)
+        return s_cls()
 
     @classmethod
     def _build_merged_batch(cls, rows):
-        out = cls([0] * len(rows), group_size=rows[0].group_size, bits=rows[0].bits)
+        spec = None
+        for row in rows:
+            r_spec = (row.group_size, row.bits, row.mode, row.indexer_kv_dtype)
+            if spec is None:
+                spec = r_spec
+            elif r_spec != spec:
+                raise ValueError(
+                    "Cannot merge BatchQSAQuantizedKVCache with mismatched "
+                    "(group_size, bits, mode, indexer_kv_dtype)"
+                )
+        group_size, bits, mode, idx_dtype = spec or (64, 8, "affine", "bf16")
+        out_cls = _batch_qsa_quantized_cache_class(mode, idx_dtype)
+        if out_cls is BatchQSAQuantizedKVCache:
+            out = BatchQSAQuantizedKVCache(
+                [0] * len(rows),
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
+                indexer_kv_dtype=idx_dtype,
+            )
+        elif out_cls is BatchQSAInt8FP8KVCache:
+            out = BatchQSAInt8FP8KVCache(
+                [0] * len(rows), group_size=group_size, bits=bits
+            )
+        else:
+            out = out_cls([0] * len(rows))
         return out, BatchQuantizedKVCache.merge(rows)
+
+
+class BatchQSANVFP4KVCache(BatchQSAQuantizedKVCache):
+    """Batched NVFP4 QAT QSA KV cache with compact FP8 E4M3FN indexer bank."""
+
+    def __init__(self, left_padding):
+        super().__init__(
+            left_padding,
+            group_size=16,
+            bits=4,
+            mode="nvfp4",
+            indexer_kv_dtype="fp8",
+        )
+
+
+class BatchQSAInt8FP8KVCache(BatchQSAQuantizedKVCache):
+    """Batched affine INT8/INT4 QSA KV cache with compact FP8 E4M3FN indexer bank."""
+
+    def __init__(self, left_padding, group_size: int = 64, bits: int = 8):
+        super().__init__(
+            left_padding,
+            group_size=group_size,
+            bits=bits,
+            mode="affine",
+            indexer_kv_dtype="fp8",
+        )
 
 
 # Dispatch decoder layers' graphs to the GPU as they are built (decode and verify
@@ -1956,9 +3218,8 @@ class Qwen4ExpQSAIndexer(nn.Module):
             paddings = cache.left_padding.tolist()
             if (
                 _BATCH_ROW_BANKS_ENABLED
-                and cache.index_keys is not None
-                and cache.index_keys.dtype == qk.dtype
-                and cache.index_offset == cache._idx
+                and cache.indexer_aligned_with(cache._idx, batch=batch)
+                and (cache.index_keys is None or cache.index_keys.dtype == qk.dtype)
                 and max(paddings) <= cache.index_offset
             ):
                 # Every row already has its first real token in the bank.
@@ -1973,18 +3234,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
                         mx.zeros((1, 1, seq_len, key_length), dtype=mx.bool_)
                     )
                     continue
-                row_cache = QSAKVCache()
-                row_cache.offset = max(0, cache.index_offset - padding)
-                if cache.index_keys is not None:
-                    row_cache.index_keys = cache.index_keys[
-                        i : i + 1, padding : cache.index_offset
-                    ]
-                    positions = cache.index_position_ids
-                    row_cache.index_position_ids = (
-                        positions[:, i : i + 1, padding : cache.index_offset]
-                        if positions.ndim == 3
-                        else positions[i : i + 1, padding : cache.index_offset]
-                    )
+                row_cache = cache.extract_indexer_row(i, padding)
                 row_positions = (
                     position_ids[:, i : i + 1, input_padding:]
                     if position_ids.ndim == 3
@@ -2010,6 +3260,14 @@ class Qwen4ExpQSAIndexer(nn.Module):
             cache.update_indexer(
                 raw_keys[:, :, self.n_heads :].squeeze(2), position_ids
             )
+            if cache.is_compact_fp8_indexer and max(paddings) <= cache.index_offset:
+                cache.pooled_indexer_rows(
+                    paddings,
+                    self.compress_ratio,
+                    self.k_layernorm,
+                    self._apply_rope,
+                    cache_tag=self,
+                )
             return mx.concatenate(row_masks, axis=0)
 
         qk = qk.reshape(batch, seq_len, self.n_heads + self.kv_heads, self.head_dim)
@@ -2019,10 +3277,13 @@ class Qwen4ExpQSAIndexer(nn.Module):
 
         if cache is not None:
             raw_keys, full_position_ids = cache.update_indexer(raw_keys, position_ids)
+            key_len = getattr(cache, "indexer_length", None)
+            if key_len is None:
+                key_len = raw_keys.shape[1]
         else:
             full_position_ids = position_ids
+            key_len = raw_keys.shape[1]
 
-        key_len = raw_keys.shape[1]
         if isinstance(past_len, mx.array):
             # Batched rows carry per-row KV offsets, but the indexer cache is
             # left-padded to one width; the masks below need aligned-column
@@ -2030,6 +3291,31 @@ class Qwen4ExpQSAIndexer(nn.Module):
             past_len = key_len - seq_len
         max_complete_blocks = key_len // self.compress_ratio
         if max_complete_blocks <= self.block_topk:
+            # In compact FP8 indexer mode, eagerly pool completed blocks even
+            # below the sparse crossover so raw history is evicted and SSD
+            # prefix blocks always have populated FP8 compressed_index_keys.
+            if (
+                cache is not None
+                and getattr(cache, "is_compact_fp8_indexer", False)
+                and max_complete_blocks > 0
+            ):
+                if isinstance(cache, BatchQSAKVCache):
+                    batch_paddings = cache.left_padding.tolist()
+                    if max(batch_paddings) <= cache.index_offset:
+                        cache.pooled_indexer_rows(
+                            batch_paddings,
+                            self.compress_ratio,
+                            self.k_layernorm,
+                            self._apply_rope,
+                            cache_tag=self,
+                        )
+                else:
+                    cache.pooled_indexer_keys(
+                        self.compress_ratio,
+                        self.k_layernorm,
+                        self._apply_rope,
+                        cache_tag=self,
+                    )
             return None
 
         query = self._apply_rope(query, position_ids)
@@ -2077,12 +3363,17 @@ class Qwen4ExpQSAIndexer(nn.Module):
             )
             if fused_mask is not None:
                 return fused_mask.reshape(1, 1, 1, key_len)
-        pooled_keys = mx.expand_dims(pooled_keys, axis=1)
         # Score in float32, as the reference does: which blocks win is a discrete
         # choice, and rounding the products flips the ones near the cut-off.
-        scores = query.astype(mx.float32) @ pooled_keys.astype(mx.float32).transpose(
-            0, 1, 3, 2
-        )
+        if pooled_keys.dtype == mx.uint8:
+            scores = _fp8_indexer_head_scores(
+                query.transpose(0, 2, 1, 3), pooled_keys, self.head_dim
+            ).transpose(0, 2, 1, 3)
+        else:
+            pooled_keys_f = mx.expand_dims(pooled_keys, axis=1)
+            scores = query.astype(mx.float32) @ pooled_keys_f.astype(mx.float32).transpose(
+                0, 1, 3, 2
+            )
         if batch == 1 and seq_len == 1 and past_len == key_len - 1:
             return self.aligned_row_mask(scores, key_len)
         return self._selection_mask(
@@ -2107,6 +3398,14 @@ class Qwen4ExpQSAIndexer(nn.Module):
         batch, seq_len, _ = qk.shape
         qk = qk.reshape(batch, seq_len, self.n_heads + self.kv_heads, self.head_dim)
         cache.update_indexer(qk[:, :, self.n_heads :].squeeze(2), position_ids)
+        if cache.is_compact_fp8_indexer:
+            cache.pooled_indexer_rows(
+                paddings,
+                self.compress_ratio,
+                self.k_layernorm,
+                self._apply_rope,
+                cache_tag=self,
+            )
         key_length = cache.index_offset
         row_masks = []
         for i, padding in enumerate(paddings):
@@ -2266,7 +3565,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Fail closed outside the proven contiguous batch-one text shape."""
 
         causal_mask = mask is None or (isinstance(mask, str) and mask == "causal")
-        if type(cache) is QSAQuantizedKVCache:
+        if isinstance(cache, QSAQuantizedKVCache):
             if not (
                 x.ndim == 3
                 and x.shape[0] == 1
@@ -2278,18 +3577,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 and cache.offset + x.shape[1] > self.indexer.token_budget
             ):
                 return False
-            if cache.offset and (
-                cache.index_keys is None
-                or cache.index_position_ids is None
-                or cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
+            if cache.offset and not cache.indexer_aligned_with(cache.offset):
                 return False
         elif not (
             x.ndim == 3
             and x.shape[0] == 1
             and causal_mask
-            and type(cache) is QSAKVCache
+            and isinstance(cache, QSAKVCache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and not target_verify
@@ -2326,7 +3620,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x.ndim == 3
             and x.shape[:2] == (1, 1)
             and causal_mask
-            and type(cache) in (QSAKVCache, QSAQuantizedKVCache)
+            and isinstance(cache, (QSAKVCache, QSAQuantizedKVCache))
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and not target_verify
@@ -2337,7 +3631,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     and tuple(position_ids.shape) == (1, 1)
                 )
                 or (
-                    type(cache) is QSAQuantizedKVCache
+                    isinstance(cache, QSAQuantizedKVCache)
                     and position_ids.ndim == 3
                     and tuple(position_ids.shape) == (3, 1, 1)
                 )
@@ -2348,14 +3642,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         # A restored/foreign cache without aligned auxiliary indexer state must
         # stay on the official path.  The gathered arm cannot safely discover
         # that mismatch after it has appended the new main K/V row.
-        if cache.offset:
-            if cache.index_keys is None or cache.index_position_ids is None:
-                return False
-            if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
-                return False
+        if cache.offset and not cache.indexer_aligned_with(cache.offset):
+            return False
 
         prospective_blocks = (cache.offset + 1) // self.indexer.compress_ratio
         return prospective_blocks > self.indexer.block_topk
@@ -2380,13 +3668,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and x.shape[0] == 1
             and x.shape[1] > 1
             and causal_mask
-            and type(cache) in (QSAKVCache, QSAQuantizedKVCache)
+            and isinstance(cache, (QSAKVCache, QSAQuantizedKVCache))
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and (
                 _rank_two_text_position_ids(position_ids, x.shape[1])
                 or (
-                    type(cache) is QSAQuantizedKVCache
+                    isinstance(cache, QSAQuantizedKVCache)
                     and position_ids is not None
                     and position_ids.ndim == 3
                     and tuple(position_ids.shape) == (3, 1, x.shape[1])
@@ -2394,14 +3682,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         ):
             return False
-        if cache.offset:
-            if cache.index_keys is None or cache.index_position_ids is None:
-                return False
-            if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
-                return False
+        if cache.offset and not cache.indexer_aligned_with(cache.offset):
+            return False
         return cache.offset + x.shape[1] > self.indexer.token_budget
 
     def _gathered_text_prefill(
@@ -2472,13 +3754,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         if dense_rows:
             dense_stop = past_len + dense_rows
             if quantized_cache:
-                dense_k = mx.dequantize(
+                dense_k = _dequantize_kv_parts(
                     *(p[:, :, :dense_stop] for p in keys),
                     group_size=kv_group_size,
                     bits=kv_bits,
                     dtype=queries.dtype,
                 )
-                dense_v = mx.dequantize(
+                dense_v = _dequantize_kv_parts(
                     *(p[:, :, :dense_stop] for p in values),
                     group_size=kv_group_size,
                     bits=kv_bits,
@@ -2497,14 +3779,15 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 ).transpose(0, 2, 1, 3)
             )
         if dense_rows < length:
+            compact_fp8 = getattr(cache, "is_compact_fp8_indexer", False)
             outputs.append(
                 contiguous_causal_gathered_qsa(
                     queries[:, :, dense_rows:],
                     keys,
                     values,
                     index_queries[:, dense_rows:],
-                    raw_index_keys,
-                    full_position_ids,
+                    None if compact_fp8 else raw_index_keys,
+                    None if compact_fp8 else full_position_ids,
                     num_query_heads=self.num_attention_heads,
                     num_key_value_heads=self.num_key_value_heads,
                     head_dim=self.head_dim,
@@ -2609,13 +3892,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             x.ndim == 3
             and x.shape[0] == 1
             and causal_mask
-            and type(cache) in (QSAKVCache, QSAQuantizedKVCache)
+            and isinstance(cache, (QSAKVCache, QSAQuantizedKVCache))
             and isinstance(cache.offset, int)
             and position_embeddings is None
             and (
                 _rank_two_text_position_ids(position_ids, x.shape[1])
                 or (
-                    type(cache) is QSAQuantizedKVCache
+                    isinstance(cache, QSAQuantizedKVCache)
                     and position_ids is not None
                     and position_ids.ndim == 3
                     and tuple(position_ids.shape) == (3, 1, x.shape[1])
@@ -2623,17 +3906,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         ):
             return False
-        if cache.offset:
-            if cache.index_keys is None or cache.index_position_ids is None:
-                return False
-            if (
-                cache.index_keys.shape[1] != cache.offset
-                or cache.index_position_ids.shape[-1] != cache.offset
-            ):
-                return False
+        if cache.offset and not cache.indexer_aligned_with(cache.offset):
+            return False
         return (
             True
-            if type(cache) is QSAQuantizedKVCache
+            if isinstance(cache, QSAQuantizedKVCache)
             else cache.offset + x.shape[1] > self.indexer.token_budget
         )
 
@@ -2775,19 +4052,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and x.shape[0] == 1
             and x.shape[1] > 1
             and causal_mask
-            and type(cache) is QSAKVCache
+            and isinstance(cache, QSAKVCache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
         ):
             return False
-        index_keys = cache.index_keys
-        index_positions = cache.index_position_ids
-        if (
-            index_keys is None
-            or index_positions is None
-            or index_keys.shape[1] != cache.offset
-            or index_positions.shape[-1] != cache.offset
-        ):
+        if not cache.indexer_aligned_with(cache.offset):
             return False
         indexer = self.indexer
         return (cache.offset + 1) // indexer.compress_ratio > indexer.block_topk
@@ -2876,12 +4146,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 index_queries.dtype, indexer.n_heads, indexer.head_dim, length
             ):
                 max_blocks = n_last // indexer.compress_ratio
-                pooled_keys = mx.expand_dims(
-                    raw_pooled_keys[:, :max_blocks], axis=1
-                ).astype(mx.float32)
-                all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
-                    0, 1, 3, 2
-                )
+                if raw_pooled_keys.dtype == mx.uint8:
+                    all_scores = _fp8_indexer_head_scores(
+                        index_queries.transpose(0, 2, 1, 3),
+                        raw_pooled_keys[:, :max_blocks],
+                        indexer.head_dim,
+                    ).transpose(0, 2, 1, 3)
+                else:
+                    pooled_keys = mx.expand_dims(
+                        raw_pooled_keys[:, :max_blocks], axis=1
+                    ).astype(mx.float32)
+                    all_scores = index_queries.astype(mx.float32) @ pooled_keys.transpose(
+                        0, 1, 3, 2
+                    )
                 masks_2d = decode_block_selection_masks_rows(
                     all_scores,
                     head_dim=indexer.head_dim,
@@ -2890,7 +4167,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     block_topk=indexer.block_topk,
                 )
         if masks_2d is None:
-            pooled_keys = mx.expand_dims(raw_pooled_keys, axis=1).astype(mx.float32)
+            pooled_keys = mx.expand_dims(
+                _indexer_keys_to_float(raw_pooled_keys).astype(mx.float32), axis=1
+            )
             row_masks = []
             for row in range(length):
                 key_tokens = past_len + row + 1
@@ -2984,7 +4263,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         ):
             return None
         batch, length = x.shape[:2]
-        if batch < 2 and type(cache) is BatchQSAKVCache:
+        if batch < 2 and isinstance(cache, BatchQSAKVCache) and not isinstance(
+            cache, BatchQSAQuantizedKVCache
+        ):
             return None
         if not 1 <= length <= _GATHERED_BATCH_MAX_QUERY:
             return None
@@ -3010,16 +4291,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and tuple(position_ids.shape[-2:]) == (batch, length)
         ):
             return None
-        index_keys = cache.index_keys
-        index_positions = cache.index_position_ids
         width = cache.index_offset
-        if (
-            index_keys is None
-            or index_positions is None
-            or width != cache._idx
-            or index_keys.shape[0] != batch
-            or index_positions.shape[-1] != width
-        ):
+        if width != cache._idx or not cache.indexer_aligned_with(width, batch=batch):
             return None
         paddings = cache.left_padding.tolist()
         tails = cache.ragged_tails() or [0] * batch
@@ -3096,7 +4369,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         tails = cache.ragged_tails() or [0] * batch
         output = (
             None
-            if isinstance(cache, BatchQSAQuantizedKVCache)
+            if (isinstance(cache, BatchQSAQuantizedKVCache) or pooled.dtype == mx.uint8)
             else batched_rows_attention(
                 index_queries,
                 pooled,
@@ -3138,18 +4411,37 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         selected = tokens.shape[-1]
         gather = tokens.reshape(batch, 1, length * selected, 1)
         if isinstance(cache, BatchQSAQuantizedKVCache):
-            selected_keys = mx.dequantize(
-                *(mx.take_along_axis(p, gather, axis=2) for p in keys),
-                group_size=cache.group_size,
-                bits=cache.bits,
-                dtype=queries.dtype,
-            )
-            selected_values = mx.dequantize(
-                *(mx.take_along_axis(p, gather, axis=2) for p in values),
-                group_size=cache.group_size,
-                bits=cache.bits,
-                dtype=queries.dtype,
-            )
+            if _is_nvfp4_gs16_kv(
+                keys,
+                batch=batch,
+                kv_heads=self.num_key_value_heads,
+                head_dim=self.head_dim,
+            ) or _is_q8_gs64_kv(
+                keys,
+                batch=batch,
+                kv_heads=self.num_key_value_heads,
+                head_dim=self.head_dim,
+            ):
+                flat_tokens = tokens.reshape(batch, length * selected)
+                selected_keys = _gather_dequant_quantized_kv_rows(
+                    keys, flat_tokens, out_dtype=queries.dtype
+                )
+                selected_values = _gather_dequant_quantized_kv_rows(
+                    values, flat_tokens, out_dtype=queries.dtype
+                )
+            else:
+                selected_keys = _dequantize_kv_parts(
+                    *(mx.take_along_axis(p, gather, axis=2) for p in keys),
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=queries.dtype,
+                )
+                selected_values = _dequantize_kv_parts(
+                    *(mx.take_along_axis(p, gather, axis=2) for p in values),
+                    group_size=cache.group_size,
+                    bits=cache.bits,
+                    dtype=queries.dtype,
+                )
         else:
             selected_keys = mx.take_along_axis(keys, gather, axis=2)
             selected_values = mx.take_along_axis(values, gather, axis=2)
@@ -3194,7 +4486,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         position_embeddings: Optional[tuple[mx.array, mx.array]] = None,
         target_verify: bool = False,
     ) -> mx.array:
-        if type(cache) is BatchQSAKVCache and cache.ragged_tails() is not None:
+        if isinstance(cache, BatchQSAKVCache) and not isinstance(
+            cache, BatchQSAQuantizedKVCache
+        ) and cache.ragged_tails() is not None:
             paddings = self._gathered_batch_paddings(
                 x, mask, cache, position_ids, position_embeddings, target_verify
             )
@@ -3307,12 +4601,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             qsa_mask is not None
             and mask is qsa_mask
             and x.shape[:2] == (1, 1)
-            and type(cache) is QSAKVCache
+            and isinstance(cache, QSAKVCache)
             and position_embeddings is None
         ):
             return self._masked_decode(x, mask, cache, position_ids)
-        if isinstance(cache, QSAQuantizedKVCache) and (
-            qsa_mask is not None or isinstance(mask, mx.array)
+        if isinstance(cache, (QSAQuantizedKVCache, BatchQSAQuantizedKVCache)) and (
+            getattr(cache, "mode", "affine") == "nvfp4"
+            or (
+                isinstance(cache, QSAQuantizedKVCache)
+                and (qsa_mask is not None or isinstance(mask, mx.array))
+            )
         ):
             return self._quantized_fused_masked_attention(
                 x,
@@ -3348,7 +4646,7 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             and x.ndim == 3
             and x.shape[0] == 1
             and x.dtype in (mx.bfloat16, mx.float16)
-            and type(cache) is QSAKVCache
+            and isinstance(cache, QSAKVCache)
             and isinstance(cache.offset, int)
             and position_embeddings is None
         ):
@@ -3655,8 +4953,8 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         self,
         x: mx.array,
         *,
-        mask: mx.array | None,
-        cache: QSAQuantizedKVCache,
+        mask: mx.array | str | None,
+        cache: QSAQuantizedKVCache | BatchQSAQuantizedKVCache,
         position_ids: mx.array | None,
         position_embeddings: tuple[mx.array, mx.array] | None,
     ) -> mx.array:
@@ -3671,13 +4969,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             position_embeddings,
             mask,
         )
-        dense_keys = mx.dequantize(
+        dense_keys = _dequantize_kv_parts(
             *(mx.contiguous(p) for p in keys),
             group_size=cache.group_size,
             bits=cache.bits,
             dtype=queries.dtype,
         )
-        dense_values = mx.dequantize(
+        dense_values = _dequantize_kv_parts(
             *(mx.contiguous(p) for p in values),
             group_size=cache.group_size,
             bits=cache.bits,
@@ -6238,6 +7536,7 @@ class LanguageModel(Qwen3_5LanguageModel):
         self.model_type = args.model_type
         self.model = Qwen4ExpModel(args)
         self.model._omlx_mtp_prime_host = weakref.ref(self)
+        self._qsa_indexer_kv_dtype = get_qsa_kv_runtime()
         self._position_ids = None
         self._rope_deltas = None
         if not args.tie_word_embeddings:
@@ -6397,9 +7696,16 @@ class LanguageModel(Qwen3_5LanguageModel):
     # The head reads only its own cache, so it can draft before the backbone commit.
     mtp_forward._omlx_head_cache_only = True
 
+    def _make_qsa_cache(self):
+        return (
+            QSAFP8IndexKVCache()
+            if getattr(self, "_qsa_indexer_kv_dtype", "bf16") == "fp8"
+            else QSAKVCache()
+        )
+
     def make_mtp_cache(self):
         mtp = self.get_mtp_module()
-        return [QSAKVCache() for _ in mtp.layers] if mtp is not None else []
+        return [self._make_qsa_cache() for _ in mtp.layers] if mtp is not None else []
 
     def make_cache(self):
         caches = []
@@ -6407,7 +7713,7 @@ class LanguageModel(Qwen3_5LanguageModel):
             if layer.is_linear:
                 caches.append(ArraysCache(size=4 if "ple" in layer else 2))
             else:
-                caches.append(QSAKVCache())
+                caches.append(self._make_qsa_cache())
         return caches
 
     @staticmethod

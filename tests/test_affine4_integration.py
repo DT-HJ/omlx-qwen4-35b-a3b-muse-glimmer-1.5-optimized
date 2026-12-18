@@ -437,10 +437,13 @@ def _fill_qsa(cache, n, positions=None):
     )
 
 
-@pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
+@pytest.mark.parametrize(
+    ("scheme", "bits", "group"),
+    [("affine8", 8.0, 64), ("affine4", 4.0, 64), ("nvfp4", 4.0, 16)],
+)
 @pytest.mark.parametrize("populated", [False, True])
 def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
-    scheduler, scheme, bits, populated
+    scheduler, scheme, bits, group, populated
 ):
     scheduler._turboquant_kv_scheme = scheme
     scheduler._turboquant_kv_bits = bits
@@ -458,7 +461,7 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
     assert type(caches[1]) is qsa.QSAQuantizedKVCache
     assert (caches[1].bits, caches[1].group_size, caches[1].offset) == (
         int(bits),
-        64,
+        group,
         7 if populated else 0,
     )
     assert type(caches[3]) is qsa.QSAKVCache
@@ -471,7 +474,9 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
     assert scheduler._infer_live_layer_cache_types()[1] is None
 
     if populated:
-        other = qsa.QSAQuantizedKVCache(group_size=64, bits=int(bits))
+        other = qsa.QSAQuantizedKVCache(
+            group_size=group, bits=int(bits), mode=caches[1].mode
+        )
         _fill_qsa(other, 4)
         merged = qsa.QSAQuantizedKVCache.merge([caches[1], other])
         assert type(merged) is qsa.BatchQSAQuantizedKVCache
@@ -488,9 +493,12 @@ def test_qwen4_qsa_uniform_quantization_converts_and_updates_signature(
             assert mx.array_equal(part, restored_part).item()
 
 
-@pytest.mark.parametrize(("scheme", "bits"), [("affine8", 8.0), ("affine4", 4.0)])
+@pytest.mark.parametrize(
+    ("scheme", "bits", "group"),
+    [("affine8", 8.0, 64), ("affine4", 4.0, 64), ("nvfp4", 4.0, 16)],
+)
 def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
-    tmp_path, scheduler, scheme, bits
+    tmp_path, scheduler, scheme, bits, group
 ):
     block_size = 16
     tokens = list(range(100, 132))
@@ -520,7 +528,9 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
 
     mx.random.seed(901 + int(bits))
     caches = _qwen4_layers()
-    caches[1] = qsa.QSAQuantizedKVCache(group_size=64, bits=int(bits))
+    caches[1] = qsa.QSAQuantizedKVCache(
+        group_size=group, bits=int(bits), mode="nvfp4" if scheme == "nvfp4" else "affine"
+    )
     for arrays in (caches[0], caches[2]):
         arrays[0] = mx.random.normal((1, 2, 4)).astype(mx.bfloat16)
         arrays[1] = mx.random.normal((1, 2, 4, 4)).astype(mx.bfloat16)
@@ -582,10 +592,11 @@ def test_qwen4_qsa_quantized_ssd_prefix_cache_roundtrip_zero_shift(
         assert type(restored[1]) is qsa.QSAQuantizedKVCache
         assert type(restored[3]) is qsa.QSAKVCache
         assert (restored[1].group_size, restored[1].bits, restored[1].offset) == (
-            64,
+            group,
             int(bits),
             32,
         )
+        assert restored[1].mode == ("nvfp4" if scheme == "nvfp4" else "affine")
         for part, restored_part in zip(
             caches[1].keys + caches[1].values, restored[1].keys + restored[1].values
         ):
