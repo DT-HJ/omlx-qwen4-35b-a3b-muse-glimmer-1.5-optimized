@@ -575,11 +575,16 @@ class LanguageModel(nn.Module):
         inputs: Optional[mx.array] = None,
         cache=None,
         inputs_embeds: Optional[mx.array] = None,
+        skip_logits: bool = False,
         **kwargs,
     ) -> LanguageModelOutput:
         if inputs is None:
             inputs = kwargs.get("input_ids")
         hidden_states = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        if skip_logits:
+            # Prefill chunks that discard logits skip the (B, M, V) lm_head
+            # projection and softcap tanh graph entirely.
+            return LanguageModelOutput(logits=hidden_states[:, -1:, :1])
         logits = self.lm_head(hidden_states) * self.output_multiplier
         softcap = self.final_logit_softcapping
         logits = mx.tanh(logits / softcap) * softcap
