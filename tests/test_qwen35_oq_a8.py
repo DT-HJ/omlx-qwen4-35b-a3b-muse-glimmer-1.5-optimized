@@ -1434,3 +1434,47 @@ def test_muse_a8_patch_waits_for_vendored_module(monkeypatch):
 
     assert dispatch._patch_muse_glimmer_a8() is False
     assert "mlx_vlm.models.muse_glimmer" not in sys.modules
+
+
+@requires_kernels
+@pytest.mark.parametrize("act_mode", [0, 1])
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("shape", [(40, 256), (3, 19, 512)])
+def test_stage_a_fused_matches_reference_bit_exact(act_mode, dtype, shape):
+    """Fused layout=1/2 kernels must match the legacy Python permute+transpose."""
+    fast = _kernels()
+    rng = np.random.default_rng(101 + act_mode)
+    x = mx.array((rng.standard_normal(shape) * 0.6).astype(np.float32), dtype)
+    k = shape[-1]
+    m = int(np.prod(shape[:-1]))
+
+    q0, s0, r0 = fast.oq_a8_quantize(x, act_mode, layout=0)
+    qn, sn, rn = fast.oq_a8_stage_a_natural(x, act_mode)
+    qv, sv, rv = fast.oq_a8_stage_a_v8(x, act_mode)
+    mx.eval(q0, s0, r0, qn, sn, rn, qv, sv, rv)
+
+    # Expected legacy Python transforms
+    exp_ra = np.array(r0).reshape(m, -1).T
+    exp_sa = np.array(s0).reshape(m, -1).T if act_mode else np.array(s0)
+    exp_qa_v8 = (
+        np.array(q0)
+        .reshape(m, k // 64, 4, 2, 4, 2)
+        .transpose(0, 1, 2, 3, 5, 4)
+        .reshape(shape)
+    )
+
+    # Natural (layout=1)
+    assert qn.shape == shape and rn.shape == exp_ra.shape and sn.shape == exp_sa.shape
+    np.testing.assert_array_equal(np.array(qn), np.array(q0))
+    np.testing.assert_array_equal(np.array(rn), exp_ra)
+    np.testing.assert_array_equal(
+        np.array(sn).view(np.uint32), exp_sa.view(np.uint32)
+    )
+
+    # Fused v8 (layout=2)
+    assert qv.shape == shape and rv.shape == exp_ra.shape and sv.shape == exp_sa.shape
+    np.testing.assert_array_equal(np.array(qv), exp_qa_v8)
+    np.testing.assert_array_equal(np.array(rv), exp_ra)
+    np.testing.assert_array_equal(
+        np.array(sv).view(np.uint32), exp_sa.view(np.uint32)
+    )

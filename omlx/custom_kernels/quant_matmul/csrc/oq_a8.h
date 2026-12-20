@@ -16,12 +16,16 @@ namespace omlx::quant_matmul {
 // the NAX metallib built next to the extension, and no earlier launch failure.
 bool oq_a8_kernels_available();
 
-// Stage A. Returns {Qa int8 [..., K], Sa float32, Ra int16 [..., K/64]}.
+// Stage A. Returns {Qa int8 [..., K], Sa float32, Ra int16}.
 // act_mode 0 gives one scale per row (Sa is [M]); act_mode 1 gives one scale
-// per group of 64 (Sa is [..., K/64]).
+// per group of 64. layout 0 keeps checkpoint order and [..., K/64] metadata;
+// layout 1 keeps checkpoint order with transposed [K/64, M] metadata; layout 2
+// fuses the Stage-A v8 intra-group permutation with transposed [K/64, M]
+// metadata.
 std::vector<mx::array> oq_a8_quantize(
     const mx::array& x,
     int act_mode = 0,
+    int layout = 0,
     mx::StreamOrDevice s = {});
 
 // INT8 x INT8 -> INT32 GEMM against packed affine Q4-Q6/Q8 weights, with the
