@@ -1507,3 +1507,40 @@ def test_muse_a8_patch_waits_for_vendored_module(monkeypatch):
 
     assert dispatch._patch_muse_glimmer_a8() is False
     assert "mlx_vlm.models.muse_glimmer" not in sys.modules
+
+
+@pytest.mark.parametrize("bits", [5, 6])
+def test_q5_q6_large_k_selects_v806_variant(bits):
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    # Large-K projection (e.g., Muse Glimmer mlp.down: N=6656, K=19968) picks v806.
+    assert dispatch._variant_for_bits(bits, n=6656, k=19968) == 806
+    # Non-large-K or N >= K projections keep v800.
+    assert dispatch._variant_for_bits(bits, n=19968, k=6656) == 800
+    assert dispatch._variant_for_bits(bits, n=4096, k=6656) == 800
+    assert dispatch._variant_for_bits(bits, n=256, k=16384) == 806
+    assert dispatch._variant_for_bits(bits) == 800
+
+
+@requires_kernels
+@pytest.mark.parametrize("bits", [5, 6])
+def test_q5_q6_v806_matches_v800_bit_exact(bits):
+    fast = _kernels()
+    m, n, k = 128, 256, 512
+    packed, scales, biases = make_quantized(n, k, bits, seed=11 + bits)
+    s_t = mx.contiguous(scales.T)
+    b_t = mx.contiguous(biases.T)
+    x = mx.array(
+        (np.random.default_rng(17 + bits).standard_normal((1, m, k)) * 0.4).astype(
+            np.float32
+        ),
+        mx.bfloat16,
+    )
+    qa, sa, ra = fast.oq_a8_stage_a_v8(x, 0)
+    y_800 = fast.oq_a8_qmm_t(qa, sa, ra, packed, s_t, b_t, bits, 0, 800)
+    y_806 = fast.oq_a8_qmm_t(qa, sa, ra, packed, s_t, b_t, bits, 0, 806)
+    mx.eval(y_800, y_806)
+    np.testing.assert_array_equal(
+        np.array(y_806.astype(mx.float32)).view(np.uint32),
+        np.array(y_800.astype(mx.float32)).view(np.uint32),
+    )
