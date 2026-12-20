@@ -16,6 +16,8 @@ The fork is periodically rebased onto upstream oMLX `main`. Current base:
 upstream `main` @ `ac72c2f8` (0.8.7). Operational-only commits (usage
 logging, weight-override sidecars) are intentionally excluded.
 
+> **Related research:** [1Cat-vLLM-Muse-Glimmer-Optimized](https://github.com/DT-HJ/1Cat-vLLM-Muse-Glimmer-Optimized) — Muse Glimmer 1.5 served in its trained NVFP4 format on NVIDIA Tesla V100 (SM70).
+
 ## Changes vs upstream
 
 | Area | Change | Status |
