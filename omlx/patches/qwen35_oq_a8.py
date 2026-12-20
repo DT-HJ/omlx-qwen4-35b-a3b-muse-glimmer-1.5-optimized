@@ -491,6 +491,9 @@ _SWIGLU = None
 
 def _make_patched_mlp(orig_call):
     def patched(self, x, *args, **kwargs):
+        # Resolve the fallback through the class attribute so a late Q4
+        # prefill patch inserted under A8 via _wrap_under_a8 takes effect.
+        inner = getattr(type(self), "_omlx_oq_a8_original_call", orig_call)
         # Skip single-token decoding before probing kernels or importing SwiGLU.
         config = getattr(self, _CONFIG_ATTR, None)
         if (
@@ -499,15 +502,15 @@ def _make_patched_mlp(orig_call):
             or x.shape[-2] <= 1
             or x.shape[-2] < config.min_tokens
         ):
-            return orig_call(self, x, *args, **kwargs)
+            return inner(self, x, *args, **kwargs)
         target_verify = bool(kwargs.get("target_verify", False))
         if args and isinstance(args[0], bool):
             target_verify = target_verify or bool(args[0])
         if target_verify:
-            return orig_call(self, x, *args, **kwargs)
+            return inner(self, x, *args, **kwargs)
         out = oq_a8_mlp(self, x, _swiglu())
         if out is None:
-            return orig_call(self, x, *args, **kwargs)
+            return inner(self, x, *args, **kwargs)
         return out
 
     return patched
@@ -705,6 +708,8 @@ def _patch_mlp_class(module_name: str, class_name: str) -> bool:
         return False
     if getattr(cls, "_omlx_oq_a8_patched", False):
         return True
+    # Always wrap outermost; qwen35_q4_mlp._wrap_under_a8 checks these
+    # attributes so late Q4 patches install underneath A8 instead of shadowing.
     orig = cls.__call__
     cls.__call__ = _make_patched_mlp(orig)
     cls._omlx_oq_a8_patched = True

@@ -320,6 +320,33 @@ def _make_patched_mlp(
     return patched
 
 
+def _wrap_under_a8(
+    cls: Any,
+    make_wrapper: Callable[[Callable[..., mx.array]], Callable[..., mx.array]],
+    patched_attr: str,
+    original_attr: str,
+) -> None:
+    """Install a Q4 prefill wrapper underneath an existing A8 wrapper.
+
+    If ``apply_qwen35_oq_a8_patch`` already wrapped ``cls.__call__``,
+    replacing ``cls.__call__`` would silently shadow A8 prefill even though
+    the A8 startup log reported success. Wrap ``_omlx_oq_a8_original_call``
+    instead so A8 stays outermost while A8-off models still hit Q4 fallback.
+    """
+    if getattr(cls, "_omlx_oq_a8_patched", False) and hasattr(
+        cls, "_omlx_oq_a8_original_call"
+    ):
+        inner = cls._omlx_oq_a8_original_call
+        cls._omlx_oq_a8_original_call = make_wrapper(inner)
+        setattr(cls, patched_attr, True)
+        setattr(cls, original_attr, inner)
+        return
+    orig = cls.__call__
+    cls.__call__ = make_wrapper(orig)
+    setattr(cls, patched_attr, True)
+    setattr(cls, original_attr, orig)
+
+
 def _patch_class(
     module_name: str,
     class_name: str,
@@ -334,10 +361,12 @@ def _patch_class(
     cls = getattr(module, class_name, None)
     if cls is None or getattr(cls, "_omlx_q4_mlp_patched", False):
         return cls is not None
-    orig = cls.__call__
-    cls.__call__ = _make_patched_mlp(orig, variant, min_tokens, q8_min_tokens)
-    cls._omlx_q4_mlp_patched = True
-    cls._omlx_q4_mlp_original_call = orig
+    _wrap_under_a8(
+        cls,
+        lambda orig: _make_patched_mlp(orig, variant, min_tokens, q8_min_tokens),
+        "_omlx_q4_mlp_patched",
+        "_omlx_q4_mlp_original_call",
+    )
     return True
 
 
@@ -855,14 +884,30 @@ def _make_patched_muse_attention(
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = muse_language.scaled_dot_product_attention(
-            queries,
-            keys,
-            values,
-            cache=cache,
-            scale=self.scale,
-            mask=mask,
-        )
+        if (
+            self.is_sliding
+            and mask is None
+            and getattr(muse_language, "_SDPA_HAS_WINDOW_SIZE", False)
+            and getattr(self, "sliding_window", None)
+            and not isinstance(keys, tuple)
+        ):
+            output = mx.fast.scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                scale=self.scale,
+                mask="causal",
+                window_size=self.sliding_window,
+            )
+        else:
+            output = muse_language.scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=self.scale,
+                mask=mask,
+            )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         output = output * mx.sigmoid(_linear_qmm(self.gate_proj, x, variant))
         return _linear_qmm(self.o_proj, output, variant)
@@ -912,12 +957,14 @@ def apply_muse_glimmer_q4_prefill_patch() -> bool:
         if attn_cls is not None and not getattr(
             attn_cls, "_omlx_q4_muse_attn_patched", False
         ):
-            orig = attn_cls.__call__
-            attn_cls.__call__ = _make_patched_muse_attention(
-                orig, variant, min_tokens, q8_min_tokens
+            _wrap_under_a8(
+                attn_cls,
+                lambda orig: _make_patched_muse_attention(
+                    orig, variant, min_tokens, q8_min_tokens
+                ),
+                "_omlx_q4_muse_attn_patched",
+                "_omlx_q4_muse_attn_original_call",
             )
-            attn_cls._omlx_q4_muse_attn_patched = True
-            attn_cls._omlx_q4_muse_attn_original_call = orig
             patched = True
 
     _MUSE_PATCHED = patched
