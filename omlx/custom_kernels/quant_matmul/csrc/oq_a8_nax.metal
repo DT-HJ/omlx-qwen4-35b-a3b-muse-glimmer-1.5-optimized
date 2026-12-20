@@ -201,22 +201,29 @@ template <typename T, int BITS, int ACT_MODE, int WM, int WN, bool PACKED>
     // about before it drops them.
     uint2 wg[4];
     uint3 wq[4];
-    const int w5_bit = BITS == 4 ? 0 : 16 * BITS * cx;
-    const int w5_word = w5_bit >> 5;
-    const int w5_sh = w5_bit & 31;
+    const int w5_word = BITS == 5 ? ((5 * cx) >> 1) : (BITS == 6 ? (3 * cx) : 0);
+    const bool w5_odd = BITS == 5 && ((cx & 1) != 0);
     STEEL_PRAGMA_UNROLL
     for (int q = 0; q < 4; ++q) {
       const device uint32_t* wr = wbase + (q & 1) * w_stride8 +
           (q >> 1) * w_stride16 + size_t(g) * w_group;
       if (BITS == 4) {
         wg[q] = reinterpret_cast<const device uint2*>(wr)[cx];
+      } else if (BITS == 6) {
+        // Q6: 96 bits per lane is exact 3-word alignment (bit offset 0 always).
+        wq[q] = uint3(wr[w5_word], wr[w5_word + 1], wr[w5_word + 2]);
       } else {
+        // Q5: 80 * cx mod 32 is always 0 (even cx) or 16 (odd cx), avoiding a
+        // variable two-step shift sequence inside the K loop.
         const uint32_t a0 = wr[w5_word];
         const uint32_t a1 = wr[w5_word + 1];
         const uint32_t a2 = wr[w5_word + 2];
-        wq[q].x = (a0 >> w5_sh) | ((a1 << (31 - w5_sh)) << 1);
-        wq[q].y = (a1 >> w5_sh) | ((a2 << (31 - w5_sh)) << 1);
-        wq[q].z = a2 >> w5_sh;
+        if (w5_odd) {
+          wq[q] = uint3(
+              (a0 >> 16) | (a1 << 16), (a1 >> 16) | (a2 << 16), a2 >> 16);
+        } else {
+          wq[q] = uint3(a0, a1, a2);
+        }
       }
     }
 
