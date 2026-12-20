@@ -111,8 +111,13 @@ bool oq_a8_packed_shape_matches(int packed_dim, int K, int bits) {
 
 std::atomic<bool> oq_nax_runtime_ok{true};
 
-// Q8 uses the (2,2) tile up to this many rows and (1,2) above.
+// Q8 uses the (2,2) tile up to 1024 rows and (1,2) above, except on
+// large-K shapes (K >= 16384 && K > N) where (2,2) stays faster up to 2048
+// rows and avoids the mlp.down A16 inversion while keeping smaller-K shapes
+// on the faster (1,2) tile.
 constexpr int kQ8WideTileMaxRows = 1024;
+constexpr int kQ8LargeKMin = 16384;
+constexpr int kQ8LargeKWideMaxRows = 2048;
 // Both Q8 tiles are this many weight rows wide.
 constexpr int kQ8TileN = 64;
 
@@ -275,8 +280,10 @@ class OqA8QmmTPrimitive : public Primitive {
     std::string kname;
     OqA8NaxVariant cfg;
     if (bits_ == 8) {
-      cfg = M <= kQ8WideTileMaxRows ? OqA8NaxVariant{64, kQ8TileN, 2, 2}
-                                    : OqA8NaxVariant{32, kQ8TileN, 1, 2};
+      const bool use_wide = M <= kQ8WideTileMaxRows ||
+          (K >= kQ8LargeKMin && K > N && M <= kQ8LargeKWideMaxRows);
+      cfg = use_wide ? OqA8NaxVariant{64, kQ8TileN, 2, 2}
+                     : OqA8NaxVariant{32, kQ8TileN, 1, 2};
       concatenate(kname, "oq_q8_a8_qmm_t_nax_am", act_mode_, "_",
                   oq_type_name(out.dtype()), "_wm_", cfg.wm, "_wn_", cfg.wn);
     } else {
