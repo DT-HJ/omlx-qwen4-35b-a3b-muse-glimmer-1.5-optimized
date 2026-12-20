@@ -2832,6 +2832,32 @@ class VLMBatchedEngine(BaseEngine):
         wire_moe_offload_slot_hooks(scheduler, self._vlm_model)
         if self._model_settings is not None:
             tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
+            tq_scheme = getattr(
+                self._model_settings, "turboquant_kv_scheme", "turboquant"
+            )
+            tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
+            tq_skip_last = getattr(
+                self._model_settings, "turboquant_skip_last", True
+            )
+            # Default Muse Glimmer 1.5 INT4 checkpoints to their QAD-trained
+            # dynamic q4_gs32_zpf16 KV cache unless the user explicitly configured
+            # a KV compression setting.
+            from ..q4_gs32_zpf16 import is_muse_glimmer_int4_checkpoint
+
+            _explicit_kv = getattr(self._model_settings, "turboquant_kv_enabled", None)
+            _model_cfg = getattr(self, "_model_config", None) or getattr(
+                self._vlm_model, "config", None
+            )
+            if (
+                not tq_enabled
+                and _explicit_kv is None
+                and isinstance(_model_cfg, dict)
+                and is_muse_glimmer_int4_checkpoint(_model_cfg)
+            ):
+                tq_enabled = True
+                tq_scheme = "q4_gs32_zpf16"
+                tq_bits = 4.0
+                tq_skip_last = False
             if tq_enabled and self.model_type == "glm5_next":
                 logger.warning(
                     "TurboQuant KV cache is not supported for GLM-5.3-Flash's "
@@ -2844,14 +2870,9 @@ class VLMBatchedEngine(BaseEngine):
                 )
 
                 apply_turboquant_attention_patch()
-                tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
                 scheduler._turboquant_kv_bits = tq_bits
-                scheduler._turboquant_kv_scheme = getattr(
-                    self._model_settings, "turboquant_kv_scheme", "turboquant"
-                )
-                scheduler._turboquant_skip_last = getattr(
-                    self._model_settings, "turboquant_skip_last", True
-                )
+                scheduler._turboquant_kv_scheme = tq_scheme
+                scheduler._turboquant_skip_last = tq_skip_last
                 inferred = scheduler._infer_live_layer_cache_types()
                 if inferred is not None and inferred[1] is None:
                     logger.warning(

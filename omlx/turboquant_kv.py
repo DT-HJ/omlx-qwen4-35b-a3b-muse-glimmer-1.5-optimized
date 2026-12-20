@@ -76,6 +76,10 @@ def quantized_cache_class(scheme: str = "turboquant"):
         from .affine4 import Affine4KVCache, Affine8KVCache
 
         return Affine8KVCache if scheme == "affine8" else Affine4KVCache
+    if scheme == "q4_gs32_zpf16":
+        from .q4_gs32_zpf16 import Q4Gs32Zpf16KVCache
+
+        return Q4Gs32Zpf16KVCache
     raise ValueError(f"Unknown KV cache quantization scheme: {scheme}")
 
 
@@ -125,6 +129,60 @@ def _rebuild_codecs(tq_cache: TurboQuantKVCache, key_state, value_state) -> None
     dummy = mx.zeros((1, 1, 1, head_dim))
     tq_cache.key_codec = _build_codec(dummy, key_bits, mode="mse", seed=seed)
     tq_cache.value_codec = _build_codec(dummy, val_bits, mode="mse", seed=seed + 1)
+
+
+def _slice_state_nd(state, end: int):
+    """Slice a quantized state along axis 2, supporting 4D ``norms`` (e.g. gs32)."""
+    if state is None:
+        return None
+    if isinstance(state, TurboQuantMSEState) and state.norms.ndim == 4:
+        return TurboQuantMSEState(
+            state.norms[:, :, :end, :], state.indices[:, :, :end, :]
+        )
+    return _slice_state(state, end)
+
+
+def _slice_state_range_nd(state, start: int, end: int):
+    """Slice ``[start:end]`` along axis 2, supporting 4D ``norms`` (e.g. gs32)."""
+    if state is None:
+        return None
+    if isinstance(state, TurboQuantMSEState) and state.norms.ndim == 4:
+        return TurboQuantMSEState(
+            state.norms[:, :, start:end, :], state.indices[:, :, start:end, :]
+        )
+    return _slice_state_range(state, start, end)
+
+
+def _write_state_nd(dst, src, start: int) -> None:
+    """Write ``src`` into ``dst`` at axis-2 offset ``start`` (supports 4D norms)."""
+    if src is None:
+        return
+    if isinstance(dst, TurboQuantMSEState) and dst.norms.ndim == 4:
+        end = start + _state_length(src)
+        dst.norms[:, :, start:end, :] = src.norms
+        dst.indices[:, :, start:end, :] = src.indices
+        return
+    _write_state(dst, src, start)
+
+
+def _reserve_state_capacity_nd(state, used: int, needed: int, step: int):
+    """Grow axis-2 capacity in ``step`` increments (supports 4D norms)."""
+    if state is None:
+        return None
+    if isinstance(state, TurboQuantMSEState) and state.norms.ndim == 4:
+        capacity = _state_length(state)
+        if capacity >= needed:
+            return state
+        new_cap = ((needed + step - 1) // step) * step
+        n, i = state.norms, state.indices
+        grown = TurboQuantMSEState(
+            mx.zeros((n.shape[0], n.shape[1], new_cap, n.shape[3]), dtype=n.dtype),
+            mx.zeros((i.shape[0], i.shape[1], new_cap, i.shape[3]), dtype=i.dtype),
+        )
+        if used > 0:
+            _write_state_nd(grown, _slice_state_nd(state, used), 0)
+        return grown
+    return _reserve_state_capacity(state, used, needed, step)
 
 
 def _concat_state_token_axis(states):

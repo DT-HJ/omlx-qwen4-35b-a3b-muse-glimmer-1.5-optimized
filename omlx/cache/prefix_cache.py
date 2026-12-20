@@ -48,6 +48,7 @@ from .paged_ssd_cache import (
     _PACKED_CACHE_TYPES,
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
+    _Q4_GS32_ZPF16_CACHE_TYPES,
     _QSA_QUANTIZED_CACHE_TYPES,
     PagedSSDCacheManager,
     _validate_affine_meta,
@@ -2658,7 +2659,10 @@ class BlockAwarePrefixCache(CacheManager):
 
                 if cache_type_name in _PACKED_CACHE_TYPES:
                     # TurboQuant v2: NamedTuple state from mlx-vlm
-                    from ..turboquant_kv import _slice_state_range, _state_length
+                    from ..turboquant_kv import (
+                        _slice_state_range_nd as _slice_state_range,
+                        _state_length,
+                    )
 
                     state = layer_state["state"]
                     if not isinstance(state, (list, tuple)) or len(state) < 2:
@@ -2682,6 +2686,8 @@ class BlockAwarePrefixCache(CacheManager):
                         if cache_type_name in _AFFINE4_CACHE_TYPES
                         else "__affine8__"
                         if cache_type_name in _AFFINE8_CACHE_TYPES
+                        else "__q4_gs32_zpf16__"
+                        if cache_type_name in _Q4_GS32_ZPF16_CACHE_TYPES
                         else "__turboquant_v2__"
                     )
                     block_slices.append((marker, (ks, vs)))
@@ -4021,7 +4027,8 @@ class BlockAwarePrefixCache(CacheManager):
                     if layer_idx < len(block_data)
                     and isinstance(block_data[layer_idx], tuple)
                     and len(block_data[layer_idx]) == 2
-                    and block_data[layer_idx][0] in ("__affine4__", "__affine8__")
+                    and block_data[layer_idx][0]
+                    in ("__affine4__", "__affine8__", "__q4_gs32_zpf16__")
                 }
                 if cache_type_name in _AFFINE_CACHE_TYPES or affine_markers:
                     expected_scheme = (
@@ -4029,6 +4036,8 @@ class BlockAwarePrefixCache(CacheManager):
                         if cache_type_name in _AFFINE4_CACHE_TYPES
                         else "affine8"
                         if cache_type_name in _AFFINE8_CACHE_TYPES
+                        else "q4_gs32_zpf16"
+                        if cache_type_name in _Q4_GS32_ZPF16_CACHE_TYPES
                         else None
                     )
                     expected_marker = (
@@ -4040,15 +4049,18 @@ class BlockAwarePrefixCache(CacheManager):
                         )
                         return None
                     from ..affine4 import Affine4KVCache, Affine8KVCache
+                    from ..q4_gs32_zpf16 import Q4Gs32Zpf16KVCache
                     from ..turboquant_kv import (
                         _join_state_token_axis,
                         _spare_capacity,
                         _state_length,
                     )
 
-                    cache_class = (
-                        Affine8KVCache if expected_scheme == "affine8" else Affine4KVCache
-                    )
+                    cache_class = {
+                        "affine4": Affine4KVCache,
+                        "affine8": Affine8KVCache,
+                        "q4_gs32_zpf16": Q4Gs32Zpf16KVCache,
+                    }[expected_scheme]
                     parts = []
                     affine_meta = None
                     for block_idx, block_data in enumerate(all_block_data):
@@ -5245,7 +5257,7 @@ class BlockAwarePrefixCache(CacheManager):
             candidates.append(first_block_meta_states[layer_idx])
         for ms in candidates:
             if isinstance(ms, (list, tuple)) and len(ms) >= 3:
-                if len(ms) > 3 and ms[3] in ("affine4", "affine8"):
+                if len(ms) > 3 and ms[3] in ("affine4", "affine8", "q4_gs32_zpf16"):
                     return None
                 try:
                     return float(ms[1]), int(ms[2])
@@ -5420,6 +5432,8 @@ class BlockAwarePrefixCache(CacheManager):
             "BatchAffine4KVCache",
             "Affine8KVCache",
             "BatchAffine8KVCache",
+            "Q4Gs32Zpf16KVCache",
+            "BatchQ4Gs32Zpf16KVCache",
             "MiniMaxM3KVCache",
         }
         non_sliceable_types = {
