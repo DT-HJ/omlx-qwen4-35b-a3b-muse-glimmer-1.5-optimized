@@ -604,6 +604,7 @@ NB_MODULE(_ext, m) {
       &omlx::quant_matmul::oq_a8_quantize,
       "x"_a,
       "act_mode"_a = 0,
+      "layout"_a = 0,
       "stream"_a = nb::none());
   m.def(
       "oq_a8_qmm_t",
