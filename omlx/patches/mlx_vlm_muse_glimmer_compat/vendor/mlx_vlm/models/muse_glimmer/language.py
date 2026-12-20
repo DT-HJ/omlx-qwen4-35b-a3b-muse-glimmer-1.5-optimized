@@ -11,6 +11,20 @@ from ..base import (
 )
 from ..cache import KVCache, RotatingKVCache
 
+
+def _sdpa_supports_window_size() -> bool:
+    try:
+        z = mx.zeros((1, 1, 1, 4), dtype=mx.float16)
+        mx.fast.scaled_dot_product_attention(
+            z, z, z, scale=0.5, mask="causal", window_size=2
+        )
+        return True
+    except TypeError:
+        return False
+
+
+_SDPA_HAS_WINDOW_SIZE = _sdpa_supports_window_size()
+
 # oMLX: the pinned mlx-vlm's rope_utils has no initialize_rope (only MRoPE
 # machinery); source it from mlx-lm, whose signature matches upstream usage.
 from mlx_lm.models.rope_utils import initialize_rope
@@ -108,6 +122,7 @@ class Attention(nn.Module):
         self.qk_scale_factor = args.qk_scale_factor
         self.use_rope = bool(args.layer_rope_theta[layer_idx])
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
+        self.sliding_window = args.sliding_window if self.is_sliding else None
 
         dim = args.hidden_size
         self.q_proj = nn.Linear(
@@ -165,14 +180,33 @@ class Attention(nn.Module):
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
 
-        output = scaled_dot_product_attention(
-            queries,
-            keys,
-            values,
-            cache=cache,
-            scale=self.scale,
-            mask=mask,
-        )
+        if (
+            self.is_sliding
+            and mask is None
+            and _SDPA_HAS_WINDOW_SIZE
+            and self.sliding_window
+            and not isinstance(keys, tuple)
+        ):
+            # Avoid the dense [T_q, T_kv] bool mask created by
+            # create_attention_mask(..., window_size=...) on rotating caches;
+            # MLX's native window_size keeps causal+window fused and bit-exact.
+            output = mx.fast.scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                scale=self.scale,
+                mask="causal",
+                window_size=self.sliding_window,
+            )
+        else:
+            output = scaled_dot_product_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=self.scale,
+                mask=mask,
+            )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         output = output * mx.sigmoid(self.gate_proj(x))
         return self.o_proj(output)
@@ -194,6 +228,7 @@ class DecoderLayer(nn.Module):
             args.hidden_size, args.post_norm_eps
         )
         self.is_sliding = args.layer_types[layer_idx] == "sliding_attention"
+        self.sliding_window = args.sliding_window if self.is_sliding else None
 
     def __call__(
         self,
@@ -251,7 +286,10 @@ class TextModel(nn.Module):
 
         full_mask = create_attention_mask(hidden_states, cache[self.full_attention_idx])
         sliding_mask = None
-        if self.sliding_attention_idx is not None:
+        if (
+            self.sliding_attention_idx is not None
+            and not (_SDPA_HAS_WINDOW_SIZE and self.sliding_window)
+        ):
             sliding_mask = create_attention_mask(
                 hidden_states,
                 cache[self.sliding_attention_idx],
