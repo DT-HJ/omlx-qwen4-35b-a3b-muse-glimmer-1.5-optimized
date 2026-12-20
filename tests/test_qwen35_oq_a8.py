@@ -1478,3 +1478,140 @@ def test_stage_a_fused_matches_reference_bit_exact(act_mode, dtype, shape):
     np.testing.assert_array_equal(
         np.array(sv).view(np.uint32), exp_sa.view(np.uint32)
     )
+
+
+def test_q4_wrapper_installs_under_existing_a8_wrapper():
+    """Calling Q4 patch after A8 patch must keep A8 outermost and route both paths."""
+    from omlx.patches import qwen35_oq_a8 as dispatch
+    from omlx.patches import qwen35_q4_mlp as q4_patch
+
+    log = []
+
+    class Dummy:
+        def __call__(self, x):
+            log.append("base")
+            return x
+
+    def fake_q4(inner):
+        def wrapped(self, x):
+            log.append("q4")
+            return inner(self, x)
+
+        return wrapped
+
+    # Simulate A8 already installed outermost (normal order: Q4 -> A8; here: A8 -> Q4)
+    orig = Dummy.__call__
+    Dummy.__call__ = dispatch._make_patched_mlp(orig)
+    Dummy._omlx_oq_a8_patched = True
+    Dummy._omlx_oq_a8_original_call = orig
+    a8_wrapper = Dummy.__call__
+
+    # Now apply Q4 late via the mutual guard helper
+    q4_patch._wrap_under_a8(
+        Dummy,
+        fake_q4,
+        "_omlx_q4_mlp_patched",
+        "_omlx_q4_mlp_original_call",
+    )
+
+    # A8 must remain outermost and Q4 must sit directly inside it
+    assert Dummy.__call__ is a8_wrapper
+    assert Dummy._omlx_q4_mlp_patched is True
+    assert Dummy._omlx_q4_mlp_original_call is orig
+
+    # A8-off instance must still reach Q4 fallback -> base
+    inst_off = Dummy()
+    x = mx.zeros((1, 128, 64), dtype=mx.bfloat16)
+    inst_off(x)
+    assert log == ["q4", "base"]
+
+    # A8-on instance must hit A8 path directly without being shadowed by Q4
+    log.clear()
+    inst_on = Dummy()
+    setattr(inst_on, dispatch._CONFIG_ATTR, dispatch.OqA8Config(min_tokens=128))
+    orig_mlp = dispatch.oq_a8_mlp
+    a8_calls = []
+
+    def fake_oq_a8_mlp(self, inp, act):
+        a8_calls.append(inp.shape[-2])
+        return inp
+
+    dispatch.oq_a8_mlp = fake_oq_a8_mlp
+    try:
+        out = inst_on(x)
+    finally:
+        dispatch.oq_a8_mlp = orig_mlp
+
+    assert a8_calls == [128]
+    assert log == []
+    assert out is x
+
+
+def test_muse_glimmer_q4_patch_reverse_order_keeps_a8_outermost(monkeypatch):
+    """Reverse order (A8 before apply_muse_glimmer_q4_prefill_patch) keeps attn_a8 active."""
+    from omlx.patches import qwen35_q4_mlp as q4_patch
+    from omlx.patches.mlx_vlm_muse_glimmer_compat import (
+        apply_mlx_vlm_muse_glimmer_compat_patch,
+    )
+
+    apply_mlx_vlm_muse_glimmer_compat_patch()
+    from mlx_vlm.models.muse_glimmer import language as muse_lang
+
+    saved = {
+        cls: (
+            cls.__call__,
+            getattr(cls, "_omlx_oq_a8_patched", None),
+            getattr(cls, "_omlx_oq_a8_original_call", None),
+            getattr(cls, "_omlx_q4_mlp_patched", None),
+            getattr(cls, "_omlx_q4_muse_attn_patched", None),
+        )
+        for cls in (muse_lang.MLP, muse_lang.Attention)
+    }
+    saved_flag = q4_patch._MUSE_PATCHED
+    monkeypatch.setattr(q4_patch, "_has_native_qmm", lambda: True)
+    q4_patch._MUSE_PATCHED = False
+    counts = {"mlp_a8": 0, "attn_a8": 0}
+
+    def make_a8_spy(key, inner):
+        def spy(self, x, *args, **kwargs):
+            counts[key] += 1
+            return x
+
+        return spy
+
+    try:
+        for cls, key in ((muse_lang.MLP, "mlp_a8"), (muse_lang.Attention, "attn_a8")):
+            orig = cls.__call__
+            cls.__call__ = make_a8_spy(key, orig)
+            cls._omlx_oq_a8_patched = True
+            cls._omlx_oq_a8_original_call = orig
+            if hasattr(cls, "_omlx_q4_mlp_patched"):
+                delattr(cls, "_omlx_q4_mlp_patched")
+            if hasattr(cls, "_omlx_q4_muse_attn_patched"):
+                delattr(cls, "_omlx_q4_muse_attn_patched")
+
+        mlp_a8_fn = muse_lang.MLP.__call__
+        attn_a8_fn = muse_lang.Attention.__call__
+
+        assert q4_patch.apply_muse_glimmer_q4_prefill_patch() is True
+        assert muse_lang.MLP.__call__ is mlp_a8_fn
+        assert muse_lang.Attention.__call__ is attn_a8_fn
+
+        dummy_x = mx.zeros((1, 128, 64), dtype=mx.bfloat16)
+        muse_lang.MLP.__call__(object(), dummy_x)
+        muse_lang.Attention.__call__(object(), dummy_x)
+        assert counts == {"mlp_a8": 1, "attn_a8": 1}
+    finally:
+        q4_patch._MUSE_PATCHED = saved_flag
+        for cls, (orig_call, a8_p, a8_o, q4_m, q4_a) in saved.items():
+            cls.__call__ = orig_call
+            for attr, val in (
+                ("_omlx_oq_a8_patched", a8_p),
+                ("_omlx_oq_a8_original_call", a8_o),
+                ("_omlx_q4_mlp_patched", q4_m),
+                ("_omlx_q4_muse_attn_patched", q4_a),
+            ):
+                if val is None and hasattr(cls, attr):
+                    delattr(cls, attr)
+                elif val is not None:
+                    setattr(cls, attr, val)
