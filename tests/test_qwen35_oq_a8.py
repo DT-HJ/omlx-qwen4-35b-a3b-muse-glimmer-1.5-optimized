@@ -1482,8 +1482,24 @@ def test_muse_a8_patch_installs_both_wrappers(monkeypatch):
     from mlx_vlm.models.muse_glimmer.language import MLP, Attention
 
     monkeypatch.setattr(dispatch, "_MUSE_PATCHED", False)
+    monkeypatch.setattr(MLP, "_omlx_oq_a8_patched", False, raising=False)
+    monkeypatch.setattr(Attention, "_omlx_oq_a8_patched", False, raising=False)
     mlp_before = MLP.__call__
     attn_before = Attention.__call__
+    monkeypatch.setattr(MLP, "__call__", mlp_before)
+    monkeypatch.setattr(Attention, "__call__", attn_before)
+    monkeypatch.setattr(
+        MLP,
+        "_omlx_oq_a8_original_call",
+        getattr(MLP, "_omlx_oq_a8_original_call", None),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        Attention,
+        "_omlx_oq_a8_original_call",
+        getattr(Attention, "_omlx_oq_a8_original_call", None),
+        raising=False,
+    )
 
     assert dispatch._patch_muse_glimmer_a8() is True
     assert MLP._omlx_oq_a8_original_call is mlp_before
