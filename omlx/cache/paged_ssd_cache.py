@@ -229,8 +229,13 @@ def _storage_layer_cache_types(
 
 _AFFINE4_CACHE_TYPES = ("Affine4KVCache", "BatchAffine4KVCache")
 _AFFINE8_CACHE_TYPES = ("Affine8KVCache", "BatchAffine8KVCache")
-_AFFINE_CACHE_TYPES = (*_AFFINE4_CACHE_TYPES, *_AFFINE8_CACHE_TYPES)
-_AFFINE_SCHEMES = {"affine4": 4.0, "affine8": 8.0}
+_Q4_GS32_ZPF16_CACHE_TYPES = ("Q4Gs32Zpf16KVCache", "BatchQ4Gs32Zpf16KVCache")
+_AFFINE_CACHE_TYPES = (
+    *_AFFINE4_CACHE_TYPES,
+    *_AFFINE8_CACHE_TYPES,
+    *_Q4_GS32_ZPF16_CACHE_TYPES,
+)
+_AFFINE_SCHEMES = {"affine4": 4.0, "affine8": 8.0, "q4_gs32_zpf16": 4.0}
 _PACKED_CACHE_TYPES = (
     "TurboQuantKVCache",
     "BatchTurboQuantKVCache",
@@ -293,6 +298,7 @@ def _canonicalize_layer_cache_types(
         "BatchTurboQuantKVCache": "TurboQuantKVCache",
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
+        "BatchQ4Gs32Zpf16KVCache": "Q4Gs32Zpf16KVCache",
         "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
         "BatchQSANVFP4KVCache": "QSANVFP4KVCache",
         "BatchQSAInt8FP8KVCache": "QSAInt8FP8KVCache",
@@ -3702,7 +3708,8 @@ class PagedSSDCacheManager(CacheManager):
                 layer_data[0]
                 if isinstance(layer_data, tuple)
                 and len(layer_data) == 2
-                and layer_data[0] in ("__affine4__", "__affine8__")
+                and layer_data[0]
+                in ("__affine4__", "__affine8__", "__q4_gs32_zpf16__")
                 else None
             )
             meta = (
@@ -3722,6 +3729,8 @@ class PagedSSDCacheManager(CacheManager):
                 if affine_class in _AFFINE4_CACHE_TYPES
                 else "__affine8__"
                 if affine_class in _AFFINE8_CACHE_TYPES
+                else "__q4_gs32_zpf16__"
+                if affine_class in _Q4_GS32_ZPF16_CACHE_TYPES
                 else None
             )
             if bool(affine_class) != bool(affine_marker) or (
@@ -3913,6 +3922,7 @@ class PagedSSDCacheManager(CacheManager):
                         "__turboquant_v2__",
                         "__affine4__",
                         "__affine8__",
+                        "__q4_gs32_zpf16__",
                     )
                 ):
                     # TurboQuant v2: NamedTuple states (ks, vs)
@@ -3928,6 +3938,7 @@ class PagedSSDCacheManager(CacheManager):
                     format_tag = {
                         "__affine4__": "affine4",
                         "__affine8__": "affine8",
+                        "__q4_gs32_zpf16__": "q4_gs32_zpf16",
                     }.get(layer_data[0], "turboquant_v2")
                     cache_list_meta[f"layer_{i}_{format_tag}"] = "1"
                     cache_list_meta[f"layer_{i}_tq_key_type"] = type(ks).__name__
@@ -4240,6 +4251,8 @@ class PagedSSDCacheManager(CacheManager):
                 if cache_type in _AFFINE4_CACHE_TYPES
                 else "affine8"
                 if cache_type in _AFFINE8_CACHE_TYPES
+                else "q4_gs32_zpf16"
+                if cache_type in _Q4_GS32_ZPF16_CACHE_TYPES
                 else None
             )
             if expected_affine_scheme != affine_scheme or (

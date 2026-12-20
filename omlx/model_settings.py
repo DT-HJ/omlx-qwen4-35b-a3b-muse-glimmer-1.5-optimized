@@ -212,11 +212,11 @@ def qsa_quant_params(scheme: str, bits: float) -> tuple[int, int, str]:
 
 def validate_kv_compression_settings(scheme: str, bits: float) -> None:
     """Validate the persisted KV cache format and bit depth."""
-    affine_bits = {"affine4": 4, "affine8": 8, "nvfp4": 4}
+    affine_bits = {"affine4": 4, "affine8": 8, "nvfp4": 4, "q4_gs32_zpf16": 4}
     if scheme not in ("turboquant", *affine_bits):
         raise ValueError(
             "turboquant_kv_scheme must be 'turboquant', 'affine4', 'affine8', "
-            "or 'nvfp4' (Qwen4 QSA only)"
+            "'nvfp4' (Qwen4 QSA only), or 'q4_gs32_zpf16'"
         )
     if scheme in affine_bits and bits != affine_bits[scheme]:
         raise ValueError(f"{scheme} requires turboquant_kv_bits={affine_bits[scheme]}")

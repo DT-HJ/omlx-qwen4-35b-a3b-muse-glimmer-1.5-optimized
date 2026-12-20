@@ -1147,7 +1147,8 @@ def _to_batched_cache_layer(cache_obj: Any) -> Any:
         _TQ_SINGLETON_CACHE_TYPE is not None
         and (
             type(cache_obj) is _TQ_SINGLETON_CACHE_TYPE
-            or type(cache_obj).__name__ in ("Affine4KVCache", "Affine8KVCache")
+            or type(cache_obj).__name__
+            in ("Affine4KVCache", "Affine8KVCache", "Q4Gs32Zpf16KVCache")
         )
     ):
         return cache_obj.merge([cache_obj])
@@ -1458,6 +1459,8 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         "BatchAffine4KVCache",
         "Affine8KVCache",
         "BatchAffine8KVCache",
+        "Q4Gs32Zpf16KVCache",
+        "BatchQ4Gs32Zpf16KVCache",
         "ChunkedKVCache",
         "MiniMaxM3KVCache",
         # Both QSA handlers support block slicing, so their growing KV and
@@ -1479,6 +1482,8 @@ _TURBOQUANT_KV_CACHE_TYPES = frozenset(
         "BatchAffine4KVCache",
         "Affine8KVCache",
         "BatchAffine8KVCache",
+        "Q4Gs32Zpf16KVCache",
+        "BatchQ4Gs32Zpf16KVCache",
     }
 )
 
@@ -4387,7 +4392,7 @@ class Scheduler:
             return False
         if (
             getattr(self, "_turboquant_kv_scheme", "turboquant")
-            not in _QSA_UNIFORM_SCHEMES
+            not in (*_QSA_UNIFORM_SCHEMES, "q4_gs32_zpf16")
             and self._model_uses_attention_sinks()
         ):
             return False
@@ -4428,6 +4433,8 @@ class Scheduler:
                 "BatchAffine4KVCache",
                 "Affine8KVCache",
                 "BatchAffine8KVCache",
+                "Q4Gs32Zpf16KVCache",
+                "BatchQ4Gs32Zpf16KVCache",
             ):
                 return True
             if class_name in ("MiniMaxM3KVCache", "MiniMaxM3BatchKVCache"):
@@ -4720,7 +4727,7 @@ class Scheduler:
         if (
             getattr(self, "_turboquant_kv_bits", None) is not None
             and getattr(self, "_turboquant_kv_scheme", "turboquant")
-            in _QSA_UNIFORM_SCHEMES
+            in (*_QSA_UNIFORM_SCHEMES, "q4_gs32_zpf16")
             and self._turboquant_eligible(prompt_cache)
         ):
             with mx.stream(self._stream):
@@ -17674,14 +17681,20 @@ class Scheduler:
             ):
                 scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
                 affine_prefill = scheme in _QSA_UNIFORM_SCHEMES
-                tq_dtype_size = (
-                    (
+                if scheme == "q4_gs32_zpf16":
+                    # 4-bit codes + FP16 scale + FP16 bias per group of 32.
+                    tq_dtype_size = (
+                        (head_dim // 8) * 4 + 2 * (head_dim // 32) * 2
+                    ) / head_dim
+                elif affine_prefill:
+                    tq_dtype_size = (
                         ((head_dim * int(self._turboquant_kv_bits) + 31) // 32 * 4 + 4)
                         / head_dim
                     )
-                    if affine_prefill
-                    else float(self._turboquant_kv_bits) / 8.0 + (2.0 / head_dim)
-                )
+                else:
+                    tq_dtype_size = (
+                        float(self._turboquant_kv_bits) / 8.0 + (2.0 / head_dim)
+                    )
                 if (
                     self._turboquant_skip_last
                     and not isinstance(actual_kv_cache_layers, bool)
@@ -17912,6 +17925,7 @@ class Scheduler:
         packed_type = {
             "affine4": "Affine4KVCache",
             "affine8": "Affine8KVCache",
+            "q4_gs32_zpf16": "Q4Gs32Zpf16KVCache",
         }.get(scheme, "TurboQuantKVCache")
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):

@@ -864,8 +864,9 @@ def _left_padded_batch_attention(real_cache, queries, keys, values, scale, mask)
     ``left_padding`` instead. Returns None for verify rows outside its envelope.
     """
     from ..affine4 import Affine4KVCache, Affine8KVCache
+    from ..q4_gs32_zpf16 import Q4Gs32Zpf16KVCache
 
-    if isinstance(real_cache, (Affine4KVCache, Affine8KVCache)):
+    if isinstance(real_cache, (Affine4KVCache, Affine8KVCache, Q4Gs32Zpf16KVCache)):
         return real_cache.attention(
             queries, keys_state=keys, values_state=values, scale=scale, mask=mask
         )
@@ -1014,8 +1015,11 @@ def apply_turboquant_attention_patch() -> bool:
 
         if isinstance(real_cache, (_TQCache, BatchTurboQuantKVCache)):
             from ..affine4 import Affine4KVCache, Affine8KVCache
+            from ..q4_gs32_zpf16 import Q4Gs32Zpf16KVCache
 
-            if isinstance(real_cache, (Affine4KVCache, Affine8KVCache)):
+            if isinstance(
+                real_cache, (Affine4KVCache, Affine8KVCache, Q4Gs32Zpf16KVCache)
+            ):
                 return real_cache.attention(
                     queries,
                     keys_state=keys,
