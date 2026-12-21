@@ -218,3 +218,83 @@ def test_strided_sliced_decode_attention_no_contiguous_copy():
         mx.max(mx.abs(out_mid.astype(mx.float32) - ref_mid.astype(mx.float32))).item()
     )
     assert max_err_mid < 5e-2, f"mid-slice max_err={max_err_mid}"
+
+
+def test_strided_fused_qknorm_and_emit_dequant_parity():
+    """Verify fused strided quantize + in-register qk_norm + emit_dequant."""
+    mx.random.seed(2026)
+    B, H_q, H_kv, L, D = 1, 32, 2, 128, 128
+    eps = 1e-5
+    k_raw = mx.random.normal((B, L, H_kv, D)).astype(mx.bfloat16)
+    v_raw = mx.random.normal((B, L, H_kv, D)).astype(mx.bfloat16)
+    q = mx.random.normal((B, H_q, L, D)).astype(mx.bfloat16)
+
+    # Non-contiguous transposed views matching projection output layout.
+    k_t = k_raw.transpose(0, 2, 1, 3)
+    v_t = v_raw.transpose(0, 2, 1, 3)
+
+    fused_cache = Q4Gs32Zpf16KVCache()
+    ks_f, vs_f = fused_cache.update_and_fetch(
+        k_t, v_t, k_norm_eps=eps, emit_dequant=True
+    )
+    if fused_cache._pending_prefill_deq is None:
+        pytest.skip("Metal GPU not available")
+    pending = fused_cache._pending_prefill_deq
+    assert pending[2] == L
+    out_fused = fused_cache.attention(q, ks_f, vs_f, scale=D**-0.5, mask="causal")
+    # Pending dequant pair must be consumed once and cleared immediately.
+    assert fused_cache._pending_prefill_deq is None
+
+    # Reference: separate rms_norm + contiguous transpose + quantize + dequant + SDPA
+    k_normed = mx.fast.rms_norm(k_raw, None, eps).transpose(0, 2, 1, 3)
+    ref_cache = Q4Gs32Zpf16KVCache()
+    ks_r, vs_r = ref_cache.update_and_fetch(k_normed, v_t)
+    dk_r, dv_r = ref_cache.dequantize(ks_r, vs_r)
+    ref_out = mx.fast.scaled_dot_product_attention(
+        q, dk_r, dv_r, scale=D**-0.5, mask="causal", force_fused=True
+    )
+
+    # Compare packed dequantized states and attention output.
+    dk_f, dv_f = fused_cache.dequantize(ks_f, vs_f)
+    k_mean_err = float(
+        mx.mean(mx.abs(dk_f.astype(mx.float32) - dk_r.astype(mx.float32))).item()
+    )
+    v_max_err = float(
+        mx.max(mx.abs(dv_f.astype(mx.float32) - dv_r.astype(mx.float32))).item()
+    )
+    out_mean_err = float(
+        mx.mean(mx.abs(out_fused.astype(mx.float32) - ref_out.astype(mx.float32))).item()
+    )
+    assert k_mean_err == 0.0, f"k_mean_err={k_mean_err}"
+    assert v_max_err == 0.0, f"v_max_err={v_max_err}"
+    assert out_mean_err < 5e-3, f"out_mean_err={out_mean_err}"
+
+
+def test_cold_prefill_direct_buffer_ownership_over_1024():
+    """Verify cold prefill >1024 tokens owns packed state directly and decodes."""
+    mx.random.seed(314)
+    B, H_q, H_kv, L, D = 1, 32, 2, 1100, 128
+    k_t = mx.random.normal((B, L, H_kv, D)).astype(mx.bfloat16).transpose(0, 2, 1, 3)
+    v_t = mx.random.normal((B, L, H_kv, D)).astype(mx.bfloat16).transpose(0, 2, 1, 3)
+    q_prefill = mx.random.normal((B, H_q, L, D)).astype(mx.bfloat16)
+    cache = Q4Gs32Zpf16KVCache()
+    ks, vs = cache.update_and_fetch(k_t, v_t, k_norm_eps=1e-5, emit_dequant=True)
+    assert cache.keys.norms.shape[2] == L
+    assert cache.offset == L
+    out_p = cache.attention(q_prefill, ks, vs, scale=D**-0.5, mask="causal")
+    assert out_p.shape == (B, H_q, L, D)
+    assert cache._pending_prefill_deq is None
+
+    # Subsequent decode step grows capacity cleanly and stays accurate.
+    k_d = mx.random.normal((B, H_kv, 1, D)).astype(mx.bfloat16)
+    v_d = mx.random.normal((B, H_kv, 1, D)).astype(mx.bfloat16)
+    q_d = mx.random.normal((B, H_q, 1, D)).astype(mx.bfloat16)
+    ks_d, vs_d = cache.update_and_fetch(k_d, v_d)
+    assert cache.offset == L + 1
+    out_d = cache.attention(q_d, ks_d, vs_d, scale=D**-0.5, mask=None)
+    dk, dv = cache.dequantize(ks_d, vs_d)
+    ref_d = mx.fast.scaled_dot_product_attention(q_d, dk, dv, scale=D**-0.5, mask=None)
+    max_err = float(
+        mx.max(mx.abs(out_d.astype(mx.float32) - ref_d.astype(mx.float32))).item()
+    )
+    assert max_err < 5e-2, f"decode max_err={max_err}"

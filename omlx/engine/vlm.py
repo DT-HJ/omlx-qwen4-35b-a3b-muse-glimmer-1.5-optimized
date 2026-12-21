@@ -2842,6 +2842,12 @@ class VLMBatchedEngine(BaseEngine):
             # Default Muse Glimmer 1.5 INT4 checkpoints to their QAD-trained
             # dynamic q4_gs32_zpf16 KV cache unless the user explicitly configured
             # a KV compression setting.
+            # NOTE (decision pending): ModelSettings.turboquant_kv_enabled
+            # currently defaults to bool=False, so `_explicit_kv is None` is
+            # unreachable until an explicit decision changes it to
+            # Optional[bool]=None (or tracks explicit persistence separately).
+            # Left disabled by default here to avoid silently enabling KV
+            # compression before approval.
             from ..q4_gs32_zpf16 import is_muse_glimmer_int4_checkpoint
 
             _explicit_kv = getattr(self._model_settings, "turboquant_kv_enabled", None)
