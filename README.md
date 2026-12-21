@@ -86,6 +86,87 @@ patches (`qwen4_ple_ssd_offload=true`, `a8_prefill_enabled=true`,
 | KV + indexer, per token | 6,400 B (NVFP4 KV + BF16 indexer) | **6,080 B** (FP8 indexer keys) | **−5.0%**; 5.94 GiB at 1M context |
 | Peak memory (`phys_footprint`) at 128K | — | **42.35 GiB** (idle `37.80 GiB`) | PLE mmap |
 
+## Measured on Mac Studio M5 Ultra
+
+A separate measurement on different hardware. These numbers are **not
+comparable** with the M5 Max tables above (different chip, GPU core count,
+memory, base version, and harness); do not read them as a scaling factor.
+
+- **Hardware:** Mac Studio, M5 Ultra, 64-core GPU, 96 GiB unified memory.
+- **Date:** 2026-12-21.
+- **Software:** this fork at `3539bf7` (oMLX 0.8.7 base), MLX 0.32.5.
+- **Method:** the server's loaded model was unloaded first, then the
+  `EnginePool` and the built-in `admin.benchmark` `_run_single_test` were driven
+  directly. One request at a time, short warm-up, Python code corpus with a
+  fixed prefix, temperature 0, `top_p` 1, max 192 output tokens,
+  `prefill_step_size` 2,048, zero cache hits. 2K / 8K / 32K are exactly 2,048 /
+  8,192 / 32,768 tokens. Each length was run for **2 passes after a warm-up and
+  the table reports the second pass** (closer to repeated use; the first pass
+  pays one-time kernel preparation costs). Model load time is excluded.
+- **Peak memory** is the maximum **MLX-reported** memory over both passes. It is
+  not system-wide and not directly comparable to the `phys_footprint` figure
+  above.
+- Only the two configurations below were measured for this section.
+
+### Same-length code input
+
+Cells are prefill / decode in `tok/s`.
+
+| Configuration | 2K | 8K | 32K | 32K TTFT (s) | Peak (GiB) |
+|---|---:|---:|---:|---:|---:|
+| Muse Glimmer 1.5 INT4, this fork + DFlash | 2,452 / 159.3 | 2,428 / 128.4 | 2,260 / 75.6 | 14.50 | 21.10 |
+| Qwen4-35B-A3B `oQ8e-mtp` (reference), this fork + MTP | 8,557 / 195.7 | 8,423 / 231.6 | 8,610 / 223.5 | 3.81 | 38.95 |
+
+The first pass is much slower than the second (for example Glimmer + DFlash at
+2K decoded at 50.0 tok/s on pass 1 and 159.3 tok/s on pass 2), because of
+one-time preparation for new operation shapes and system state. With only two
+passes, do not rank near-equal results.
+
+### Six short prompts
+
+One run each, greedy decode in `tok/s`, arithmetic mean. The prompts are
+encoded directly with each model's tokenizer, without a chat template or a
+real agent system prompt.
+
+| Configuration | Mean decode (`tok/s`) |
+|---|---:|
+| Muse Glimmer 1.5 INT4, this fork + DFlash | 94.6 |
+| Qwen4-35B-A3B `oQ8e-mtp` (reference), this fork + MTP | 186.2 |
+
+### Long context (single run per length)
+
+Each length was measured once in a separate process. The Qwen4 `8k`/`32k`/
+`64k`/`128k` labels correspond to about 6.6K / 26.1K / 52.2K / 104.3K real
+input tokens, rounded to integers here. For Glimmer, 104,300 tokens and the full
+131,072-token window minus the 192-token output budget (130,880) were measured.
+
+| Configuration | Input tokens | Prefill (`tok/s`) | Decode (`tok/s`) | TTFT (s) | Peak (GiB) |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 `oQ8e-mtp` + MTP | 6,600 | 3,855.8 | 233.8 | 1.71 | 37.93 |
+| Qwen4 `oQ8e-mtp` + MTP | 26,100 | 6,612.4 | 197.0 | 3.95 | 38.87 |
+| Qwen4 `oQ8e-mtp` + MTP | 52,200 | 8,402.5 | 182.7 | 6.21 | 39.11 |
+| Qwen4 `oQ8e-mtp` + MTP | 104,300 | 7,912.9 | 172.3 | 13.18 | 39.52 |
+| Glimmer INT4 + DFlash | 104,300 | 1,838.9 | 38.2 | 56.72 | 21.43 |
+| Glimmer INT4 + DFlash | 130,880 | 1,726.3 | 55.4 | 75.82 | 21.52 |
+
+### Interpretation limits
+
+- The Qwen4 reference weights are the `oQ8e-mtp` revision `a6ecad024f`, the same
+  as in the section above, loaded only from a dedicated benchmark directory.
+- Fork settings: Glimmer INT4 uses A8 prefill and `q4_gs32_zpf16` KV on the 13
+  global layers, with requantization of the original DFlash-2 draft weights
+  turned off. Qwen4 uses PLE SSD offload, A8 prefill, NVFP4 KV, and the FP8
+  indexer.
+- Comparisons with the previously released app (0.8.6rc2 with its own
+  per-model settings) changed the version and several settings at the same
+  time, so **any difference against it is not attributed to this fork** and is
+  not reported here. Likewise, the ratio between speculative decoding on and
+  off inside this fork is not an app-change effect, since the previous app
+  already used speculative decoding.
+- This is a speed test only. It does not evaluate code-execution success,
+  hallucination, multilingual mixing, or long-horizon planning accuracy, and
+  results depend on the generated content.
+
 ## Models used
 
 | Model | Weights | Notes |
