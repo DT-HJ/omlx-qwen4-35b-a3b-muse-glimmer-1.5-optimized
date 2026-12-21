@@ -1456,6 +1456,8 @@
   "modal.model_settings.kv_compression_affine4_hint": "Сжимает KV-кэш в 4-битный Affine4 по мере обработки промпта. Декодирование использует внимание Metal TensorOps, если система его поддерживает, иначе — переносимую реализацию.",
   "modal.model_settings.kv_compression_affine8": "Affine8 (8 бит)",
   "modal.model_settings.kv_compression_affine8_hint": "Сжимает KV-кэш в 8-битный Affine8 при обработке промпта, обеспечивая более высокую точность, чем Affine4, через тот же инкрементальный путь для длинного контекста.",
+  "modal.model_settings.kv_compression_nvfp4": "NVFP4 (4 бита, Qwen4 QSA)",
+  "modal.model_settings.kv_compression_nvfp4_hint": "Сжимает K/V Qwen4 QSA в 4-битный NVFP4 (размер группы 16) с объединённой квантизацией prefill и деквантизацией decode. Индексатор остаётся в BF16.",
   "modal.model_settings.vlm_mtp_compression_conflict": "Сначала отключите DFlash / SpecPrefill / MTP / сжатие KV-кэша: VLM MTP управляет путём спекулятивного декодирования.",
   "modal.model_settings.qwen_ane": "Ускорение ANE",
   "modal.model_settings.qwen_ane_hint": "Используйте Apple Neural Engine для длинных запросов.",

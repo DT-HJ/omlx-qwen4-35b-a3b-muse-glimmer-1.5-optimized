@@ -121,7 +121,7 @@ final class ThroughputBenchScreenVM {
         if s.turboquantKvEnabled == true {
             let scheme = s.turboquantKvScheme ?? "turboquant"
             let name = scheme == "affine4"
-                ? "Affine4 KV" : scheme == "affine8" ? "Affine8 KV" : "TurboQuant KV"
+                ? "Affine4 KV" : scheme == "affine8" ? "Affine8 KV" : scheme == "nvfp4" ? "NVFP4 KV" : "TurboQuant KV"
             if let bits = s.turboquantKvBits {
                 let text = bits == bits.rounded()
                     ? String(Int(bits))

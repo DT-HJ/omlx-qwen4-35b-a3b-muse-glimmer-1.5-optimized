@@ -81,7 +81,7 @@ for (const model of [{is_paroquant: true}, {config_model_type: 'diffusion_gemma'
     assert.equal(state.turboquant_kv_bits, 4);
 }
 // Turning compression off must keep the affine bit width the server validates.
-for (const [scheme, bits] of [['affine8', 8], ['affine4', 4], ['turboquant', 4]]) {
+for (const [scheme, bits] of [['affine8', 8], ['affine4', 4], ['nvfp4', 4], ['turboquant', 4]]) {
     const off = app.buildModelSettingsState({}, {turboquant_kv_enabled: false, turboquant_kv_scheme: scheme, turboquant_kv_bits: 8});
     const payload = app.buildModelSettingsPayload(off);
     assert.equal(payload.turboquant_kv_scheme, scheme);
@@ -212,6 +212,8 @@ def test_model_settings_feature_i18n_keys_exist_in_every_locale():
         "modal.model_settings.kv_compression_affine4_hint",
         "modal.model_settings.kv_compression_affine8",
         "modal.model_settings.kv_compression_affine8_hint",
+        "modal.model_settings.kv_compression_nvfp4",
+        "modal.model_settings.kv_compression_nvfp4_hint",
         "modal.model_settings.vlm_mtp_compression_conflict",
         "modal.model_settings.qwen_ane",
         "modal.model_settings.qwen_ane_hint",

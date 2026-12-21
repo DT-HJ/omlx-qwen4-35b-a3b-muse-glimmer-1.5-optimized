@@ -1456,6 +1456,8 @@
   "modal.model_settings.kv_compression_affine4_hint": "프롬프트를 처리하는 동안 KV 캐시를 4비트 Affine4로 압축합니다. 시스템이 지원하면 디코드에 Metal TensorOps 어텐션을 사용하고, 그렇지 않으면 범용 구현을 사용합니다.",
   "modal.model_settings.kv_compression_affine8": "Affine8 (8비트)",
   "modal.model_settings.kv_compression_affine8_hint": "프롬프트 처리 중 KV 캐시를 8비트 Affine8로 압축하여 Affine4보다 높은 정밀도를 제공하며, 동일한 증분 긴 컨텍스트 경로를 사용합니다.",
+  "modal.model_settings.kv_compression_nvfp4": "NVFP4 (4비트, Qwen4 QSA)",
+  "modal.model_settings.kv_compression_nvfp4_hint": "Qwen4 QSA K/V를 4비트 NVFP4(그룹 크기 16)로 압축하며, 융합 프리필 양자화 및 디코드 복원 커널을 사용합니다. 인덱서는 BF16을 유지합니다.",
   "modal.model_settings.vlm_mtp_compression_conflict": "먼저 DFlash / SpecPrefill / MTP / KV 캐시 압축을 비활성화하세요. VLM MTP가 추측 디코딩 경로를 제어합니다.",
   "modal.model_settings.qwen_ane": "ANE 가속",
   "modal.model_settings.qwen_ane_hint": "긴 입력을 처리할 때 Apple Neural Engine을 함께 사용합니다.",

@@ -1456,6 +1456,8 @@
   "modal.model_settings.kv_compression_affine4_hint": "Compresse le cache KV en Affine4 sur 4 bits pendant le traitement du prompt. Le décodage utilise l’attention Metal TensorOps lorsque le système la prend en charge, sinon une implémentation portable.",
   "modal.model_settings.kv_compression_affine8": "Affine8 (8 bits)",
   "modal.model_settings.kv_compression_affine8_hint": "Compresse le cache KV en Affine8 sur 8 bits pendant le traitement du prompt afin d’offrir une meilleure précision qu’Affine4, avec le même chemin incrémental pour les contextes longs.",
+  "modal.model_settings.kv_compression_nvfp4": "NVFP4 (4 bits, Qwen4 QSA)",
+  "modal.model_settings.kv_compression_nvfp4_hint": "Compresse les K/V Qwen4 QSA en NVFP4 4 bits (taille de groupe 16) avec quantification de prefill et déquantification de decode fusionnées. L'indexeur reste en BF16.",
   "modal.model_settings.vlm_mtp_compression_conflict": "Désactivez d’abord DFlash / SpecPrefill / MTP / la compression du cache KV : VLM MTP contrôle le chemin de décodage spéculatif.",
   "modal.model_settings.qwen_ane": "Accélération ANE",
   "modal.model_settings.qwen_ane_hint": "Utiliser le Neural Engine pour les requêtes longues.",

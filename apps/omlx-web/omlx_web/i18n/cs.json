@@ -1456,6 +1456,8 @@
   "modal.model_settings.kv_compression_affine4_hint": "Komprimuje KV cache do 4bitového formátu Affine4 během zpracování promptu. Dekódování používá attention Metal TensorOps, pokud ji systém podporuje, jinak přenosnou implementaci.",
   "modal.model_settings.kv_compression_affine8": "Affine8 (8 bitů)",
   "modal.model_settings.kv_compression_affine8_hint": "Komprimuje KV cache do 8bitového formátu Affine8 během zpracování promptu a nabízí vyšší přesnost než Affine4 se stejnou inkrementální cestou pro dlouhý kontext.",
+  "modal.model_settings.kv_compression_nvfp4": "NVFP4 (4 bity, Qwen4 QSA)",
+  "modal.model_settings.kv_compression_nvfp4_hint": "Komprimuje K/V Qwen4 QSA do 4bitového NVFP4 (velikost skupiny 16) se sloučenou kvantizací prefill a dekvantizací decode. Indexer zůstává v BF16.",
   "modal.model_settings.vlm_mtp_compression_conflict": "Nejprve vypněte DFlash / SpecPrefill / MTP / kompresi KV cache - cestu spekulativního dekódování vlastní VLM MTP.",
   "modal.model_settings.qwen_ane": "Akcelerace ANE",
   "modal.model_settings.qwen_ane_hint": "Zpracovat dlouhé vstupy pomocí Apple Neural Engine.",

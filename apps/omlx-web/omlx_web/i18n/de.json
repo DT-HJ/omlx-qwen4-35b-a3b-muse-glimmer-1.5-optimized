@@ -1456,6 +1456,8 @@
   "modal.model_settings.kv_compression_affine4_hint": "Komprimiert den KV-Cache während der Prompt-Verarbeitung auf 4-Bit-Affine4. Die Decodierung verwendet Metal-TensorOps-Attention, sofern das System dies unterstützt; andernfalls wird eine portable Alternative verwendet.",
   "modal.model_settings.kv_compression_affine8": "Affine8 (8-Bit)",
   "modal.model_settings.kv_compression_affine8_hint": "Komprimiert den KV-Cache während der Prompt-Verarbeitung auf 8-Bit-Affine8. Bietet höhere Präzision als Affine4 mit demselben inkrementellen Verarbeitungspfad für lange Kontexte.",
+  "modal.model_settings.kv_compression_nvfp4": "NVFP4 (4-Bit, Qwen4 QSA)",
+  "modal.model_settings.kv_compression_nvfp4_hint": "Komprimiert Qwen4 QSA K/V in 4-Bit-NVFP4 (Gruppengröße 16) mit fusionierter Prefill-Quantisierung und Decode-Dequantisierung. Der Indexer bleibt in BF16.",
   "modal.model_settings.vlm_mtp_compression_conflict": "Deaktivieren Sie zuerst DFlash / SpecPrefill / MTP / KV-Cache-Komprimierung – VLM MTP verwendet den spekulativen Decodierungspfad exklusiv.",
   "modal.model_settings.qwen_ane": "ANE-Beschleunigung",
   "modal.model_settings.qwen_ane_hint": "Die Apple Neural Engine für lange Prompts nutzen.",

@@ -1456,6 +1456,8 @@
   "modal.model_settings.kv_compression_affine4_hint": "プロンプトの処理中に KV キャッシュを 4 ビット Affine4 に圧縮します。システムが対応していればデコードに Metal TensorOps アテンションを使用し、対応していない場合は汎用実装を使用します。",
   "modal.model_settings.kv_compression_affine8": "Affine8（8 ビット）",
   "modal.model_settings.kv_compression_affine8_hint": "プロンプト処理中に KV キャッシュを 8 ビット Affine8 に圧縮し、Affine4 より高い精度を同じ長文脈向け増分処理で提供します。",
+  "modal.model_settings.kv_compression_nvfp4": "NVFP4 (4ビット、Qwen4 QSA)",
+  "modal.model_settings.kv_compression_nvfp4_hint": "Qwen4 QSA の K/V を 4 ビット NVFP4（グループサイズ 16）に圧縮し、融合プリフィル量子化とデコード復元カーネルを使用します。インデクサは BF16 のままです。",
   "modal.model_settings.vlm_mtp_compression_conflict": "先に DFlash / SpecPrefill / MTP / KV キャッシュ圧縮を無効にしてください。VLM MTP が投機的デコード処理を制御します。",
   "modal.model_settings.qwen_ane": "ANE アクセラレーション",
   "modal.model_settings.qwen_ane_hint": "長い入力の処理に Apple Neural Engine を使用します。",

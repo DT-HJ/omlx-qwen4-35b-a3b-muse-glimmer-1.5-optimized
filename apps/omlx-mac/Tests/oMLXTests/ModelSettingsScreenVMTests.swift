@@ -82,6 +82,19 @@ final class ModelSettingsScreenVMTests: XCTestCase {
         XCTAssertEqual(settings["turboquant_kv_bits"]?.value as? Double, 8)
     }
 
+    func testNvfp4IsIncludedInWorkingProfile() {
+        let vm = ModelSettingsScreenVM()
+        vm.turboquantKvEnabled = true
+        vm.turboquantKvScheme = "nvfp4"
+        vm.turboquantKvBits = "8"
+
+        let settings = vm.currentSettingsDict()
+
+        XCTAssertEqual(settings["turboquant_kv_enabled"]?.value as? Bool, true)
+        XCTAssertEqual(settings["turboquant_kv_scheme"]?.value as? String, "nvfp4")
+        XCTAssertEqual(settings["turboquant_kv_bits"]?.value as? Double, 4)
+    }
+
     func testLightningMtpAllowsTurboQuantInWorkingProfile() {
         let vm = ModelSettingsScreenVM()
         vm.mtpEnabled = true

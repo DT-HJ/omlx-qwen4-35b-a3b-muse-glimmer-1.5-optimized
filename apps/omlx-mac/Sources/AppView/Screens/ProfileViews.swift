@@ -963,7 +963,8 @@ struct ProfileDetailCard: View {
         let scheme = s["turboquant_kv_scheme"]?.value as? String ?? "turboquant"
         let baseName = scheme == "affine4"
             ? "Affine4 KV"
-            : scheme == "affine8" ? "Affine8 KV" : String(
+            : scheme == "affine8" ? "Affine8 KV"
+            : scheme == "nvfp4" ? "NVFP4 KV" : String(
                 localized: "profile.detail.acceleration.turboquant",
                 defaultValue: "TurboQuant KV",
                 comment: "Acceleration chip base name for TurboQuant KV-cache compression"

@@ -1456,6 +1456,8 @@
   "modal.model_settings.kv_compression_affine4_hint": "在处理提示词时将 KV 缓存压缩为 4 位 Affine4。系统支持时解码使用 Metal TensorOps 注意力，否则使用通用实现。",
   "modal.model_settings.kv_compression_affine8": "Affine8（8 位）",
   "modal.model_settings.kv_compression_affine8_hint": "处理提示词时将 KV 缓存压缩为 8 位 Affine8，通过相同的长上下文增量路径提供比 Affine4 更高的精度。",
+  "modal.model_settings.kv_compression_nvfp4": "NVFP4（4 位，Qwen4 QSA）",
+  "modal.model_settings.kv_compression_nvfp4_hint": "将 Qwen4 QSA 的 K/V 压缩为 4 位 NVFP4（分组大小 16），使用融合预填充量化与解码反量化内核。索引器保持 BF16。",
   "modal.model_settings.vlm_mtp_compression_conflict": "请先关闭 DFlash / SpecPrefill / MTP / KV 缓存压缩 — VLM MTP 独占推测解码路径。",
   "modal.model_settings.qwen_ane": "ANE 加速",
   "modal.model_settings.qwen_ane_hint": "使用 Apple 神经网络引擎处理长提示词。",

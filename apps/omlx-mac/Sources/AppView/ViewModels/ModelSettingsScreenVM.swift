@@ -108,6 +108,7 @@ final class ModelSettingsScreenVM {
             ("turboquant", "TurboQuant"),
             ("affine4", "Affine4 · 4-bit"),
             ("affine8", "Affine8 · 8-bit"),
+            ("nvfp4", "NVFP4 · 4-bit"),
         ]
     }
 
@@ -967,7 +968,7 @@ final class ModelSettingsScreenVM {
         case .turboquantKvEnabled:     patch.turboquantKvEnabled = turboquantKvEnabled
         case .turboquantKvScheme:
             patch.turboquantKvScheme = turboquantKvScheme
-            if turboquantKvScheme == "affine4" {
+            if turboquantKvScheme == "affine4" || turboquantKvScheme == "nvfp4" {
                 turboquantKvBits = "4"
                 patch.turboquantKvBits = 4
             } else if turboquantKvScheme == "affine8" {
@@ -1909,7 +1910,7 @@ final class ModelSettingsScreenVM {
             putBool(ProfileSettingsKey.turboquantKvEnabled, turboquantKvEnabled)
             if turboquantKvEnabled {
                 putString(ProfileSettingsKey.turboquantKvScheme, turboquantKvScheme)
-                let fixedBits = turboquantKvScheme == "affine4"
+                let fixedBits = (turboquantKvScheme == "affine4" || turboquantKvScheme == "nvfp4")
                     ? 4.0 : turboquantKvScheme == "affine8" ? 8.0 : nil
                 if let bits = fixedBits ?? Double(turboquantKvBits) {
                     out[ProfileSettingsKey.turboquantKvBits] = AnyCodable(bits)
