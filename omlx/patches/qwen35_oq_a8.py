@@ -138,9 +138,6 @@ def _layout_for_bits(bits: int) -> int:
 # window per row and prefers a smaller tile.
 _DEFAULT_VARIANT_Q4 = 806
 _DEFAULT_VARIANT_Q5 = 800
-# On large-K projections (e.g., mlp.down where K > N), the smaller (32,64,1,2)
-# tile improves occupancy for Q5/Q6 and beats v800 by ~10-14% on M5 Max.
-_Q56_LARGE_K_MIN = 16384
 
 _VARIANT_MIN = 800
 
@@ -148,15 +145,11 @@ _VARIANT_MIN = 800
 _Q8_TILE_N = 64
 
 
-def _variant_for_bits(bits: int, n: int = 0, k: int = 0) -> int:
+def _variant_for_bits(bits: int) -> int:
     # Q4 and Q5 are autotuned independently: Q5 reads a second plane per
     # weight row and costs more registers, so the best tile need not match.
     # Q6 reads the same three-word window as Q5.
-    if bits in (5, 6):
-        if k >= _Q56_LARGE_K_MIN and k > n:
-            return _DEFAULT_VARIANT_Q4
-        return _DEFAULT_VARIANT_Q5
-    return _DEFAULT_VARIANT_Q4
+    return _DEFAULT_VARIANT_Q5 if bits in (5, 6) else _DEFAULT_VARIANT_Q4
 
 
 def classify_linear(linear: Any) -> OqA8Plan | None:
@@ -177,7 +170,7 @@ def classify_linear(linear: Any) -> OqA8Plan | None:
 def _classify_uncached(linear: Any) -> OqA8Plan | None:
     if isinstance(linear, PackedLinear):
         # Always Q4 GS64 with bfloat16 metadata; the kernel reads its tiles.
-        return _plan_for(4, linear.output_dims, linear.input_dims, packed=True)
+        return _plan_for(4, linear.output_dims, packed=True)
     if not isinstance(linear, nn.QuantizedLinear):
         return None
     if getattr(linear, "mode", None) != "affine":
@@ -208,15 +201,15 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
     input_dim = scales.shape[1] * _GROUP_SIZE
     if weight.shape[1] * 32 != input_dim * int(bits):
         return None
-    return _plan_for(int(bits), weight.shape[0], input_dim)
+    return _plan_for(int(bits), weight.shape[0])
 
 
-def _plan_for(bits: int, n: int, k: int = 0, packed: bool = False) -> OqA8Plan | None:
+def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
     plan = OqA8Plan(
         bits=bits,
         group_size=_GROUP_SIZE,
         act_mode=_act_mode_for_bits(bits),
-        variant=_variant_for_bits(bits, n, k),
+        variant=_variant_for_bits(bits),
         packed=packed,
     )
 
