@@ -117,7 +117,6 @@ class Model(nn.Module):
             input_ids,
             cache=cache,
             inputs_embeds=embeddings.inputs_embeds,
-            skip_logits=kwargs.get("skip_logits", False),
         )
 
     @property
