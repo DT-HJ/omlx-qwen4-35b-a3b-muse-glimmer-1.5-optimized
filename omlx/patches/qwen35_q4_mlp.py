@@ -877,16 +877,32 @@ def _make_patched_muse_attention(
                 queries.dtype
             )
         queries = queries.transpose(0, 2, 1, 3)
-        keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
-        values = values.transpose(0, 2, 1, 3)
-
         if self.use_rope:
+            keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
+            values = values.transpose(0, 2, 1, 3)
             offset = cache.offset if cache is not None else 0
             queries = self.rope(queries, offset=offset)
             keys = self.rope(keys, offset=offset)
-
-        if cache is not None:
-            keys, values = cache.update_and_fetch(keys, values)
+            if cache is not None:
+                keys, values = cache.update_and_fetch(keys, values)
+        else:
+            keys_t = keys.transpose(0, 2, 1, 3)
+            values_t = values.transpose(0, 2, 1, 3)
+            real_cache = getattr(cache, "_cache", cache)
+            if cache is not None and getattr(
+                real_cache, "quantization_scheme", None
+            ) == "q4_gs32_zpf16":
+                keys, values = real_cache.update_and_fetch(
+                    keys_t,
+                    values_t,
+                    k_norm_eps=self.qk_norm.eps,
+                    emit_dequant=(length > 16),
+                )
+            else:
+                keys = self.qk_norm(keys).transpose(0, 2, 1, 3)
+                values = values_t
+                if cache is not None:
+                    keys, values = cache.update_and_fetch(keys, values)
 
         if (
             self.is_sliding

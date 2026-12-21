@@ -112,9 +112,42 @@ _FUSED_QUANTIZE_SOURCE = r"""
     uint row = threadgroup_position_in_grid.x;
     uint is_value = threadgroup_position_in_grid.y;
 
+    long in_off = 0;
+    uint r = row;
+    if (is_value) {
+        for (int axis = 2; axis >= 0; --axis) {
+            uint coord = r % uint(values_shape[axis]);
+            r /= uint(values_shape[axis]);
+            in_off += long(coord) * long(values_strides[axis]);
+        }
+        in_off += long(tid) * long(values_strides[3]);
+    } else {
+        for (int axis = 2; axis >= 0; --axis) {
+            uint coord = r % uint(keys_shape[axis]);
+            r /= uint(keys_shape[axis]);
+            in_off += long(coord) * long(keys_strides[axis]);
+        }
+        in_off += long(tid) * long(keys_strides[3]);
+    }
+
     float x = is_value
-        ? static_cast<float>(values[row * Dim + tid])
-        : static_cast<float>(keys[row * Dim + tid]);
+        ? static_cast<float>(values[in_off])
+        : static_cast<float>(keys[in_off]);
+
+    if (NormK && !is_value) {
+        threadgroup float sq_shared[kNumGroups];
+        float sg_sq = simd_sum(x * x);
+        if (lane == 0u) {
+            sq_shared[g] = sg_sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total_sq = 0.0f;
+        for (uint gi = 0u; gi < kNumGroups; ++gi) {
+            total_sq += sq_shared[gi];
+        }
+        float inv_rms = metal::rsqrt(total_sq * (1.0f / float(Dim)) + norm_params[0]);
+        x = static_cast<float>(static_cast<KeyType>(x * inv_rms));
+    }
 
     float mn = simd_min(x);
     float mx_val = simd_max(x);
@@ -156,9 +189,18 @@ _FUSED_QUANTIZE_SOURCE = r"""
     }
 """
 
+_FUSED_QUANTIZE_DEQ_SOURCE = _FUSED_QUANTIZE_SOURCE + r"""
+    float deq = static_cast<float>(q) * scale + bias;
+    if (is_value) {
+        value_deq[row * Dim + tid] = static_cast<DeqType>(deq);
+    } else {
+        key_deq[row * Dim + tid] = static_cast<DeqType>(deq);
+    }
+"""
+
 
 @cache
-def _fused_quantize_kernel(dim: int):
+def _fused_quantize_kernel(dim: int, emit_dequant: bool = False):
     if (
         not (hasattr(mx, "metal") and mx.metal.is_available())
         or dim < 32
@@ -166,12 +208,41 @@ def _fused_quantize_kernel(dim: int):
         or dim % 32 != 0
     ):
         return None
+    if emit_dequant:
+        return mx.fast.metal_kernel(
+            name=f"q4_gs32_zpf16_fused_kv_quantize_deq_d{dim}",
+            input_names=["keys", "values", "norm_params"],
+            output_names=[
+                "key_norms",
+                "key_packed",
+                "value_norms",
+                "value_packed",
+                "key_deq",
+                "value_deq",
+            ],
+            ensure_row_contiguous=False,
+            source=_FUSED_QUANTIZE_DEQ_SOURCE,
+        )
     return mx.fast.metal_kernel(
         name=f"q4_gs32_zpf16_fused_kv_quantize_d{dim}",
-        input_names=["keys", "values"],
+        input_names=["keys", "values", "norm_params"],
         output_names=["key_norms", "key_packed", "value_norms", "value_packed"],
+        ensure_row_contiguous=False,
         source=_FUSED_QUANTIZE_SOURCE,
     )
+
+
+_NORM_PARAMS_CACHE: dict[float, mx.array] = {}
+
+
+def _get_norm_params(eps: float) -> mx.array:
+    key = float(eps)
+    arr = _NORM_PARAMS_CACHE.get(key)
+    if arr is None:
+        arr = mx.array([key], dtype=mx.float32)
+        mx.eval(arr)
+        _NORM_PARAMS_CACHE[key] = arr
+    return arr
 
 
 _DEQUANTIZE_SOURCE = r"""
@@ -1449,6 +1520,7 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
         super().__init__(bits=self.bits, seed=int(seed))
         self.group_size = Q4_GS32_GROUP_SIZE
         self._key_dim = self._value_dim = 0
+        self._pending_prefill_deq = None
 
     @property
     def cache_step(self):
@@ -1512,6 +1584,7 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
         self._shadow_keys = self._shadow_values = None
+        self._pending_prefill_deq = None
 
     @classmethod
     def from_state(cls, state, meta_state=None):
@@ -1624,6 +1697,7 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
         self._cached_state = None
         self._cached_state_offset = -1
         self._shadow_keys = self._shadow_values = None
+        self._pending_prefill_deq = None
 
     def rebuild_codecs(self, keys_state, values_state):
         keys_state, values_state = self._unwrap(keys_state), self._unwrap(values_state)
@@ -1666,78 +1740,128 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
         self.key_codec = self.codec_class(dimensions[0], self.seed)
         self.value_codec = self.codec_class(dimensions[1], self.seed + 1)
 
-    def _try_fused_kv_quantize(self, keys: mx.array, values: mx.array):
+    def _try_fused_kv_quantize(
+        self,
+        keys: mx.array,
+        values: mx.array,
+        *,
+        k_norm_eps: float | None = None,
+        emit_dequant: bool = False,
+    ):
         self._ensure_codecs(keys, values)
         if mx.default_device() != mx.gpu or values.shape != keys.shape:
             return None, None
+        if emit_dequant and values.dtype != keys.dtype:
+            return None, None
         dim = keys.shape[-1]
-        sig = (dim, keys.dtype, values.dtype)
+        norm_k = k_norm_eps is not None
+        deq_dtype = keys.dtype if emit_dequant else None
+        sig = (dim, keys.dtype, values.dtype, norm_k, emit_dequant, deq_dtype)
         if _FUSED_QUANTIZE_LAUNCHABLE.get(sig) is False:
             return None, None
-        kernel = _fused_quantize_kernel(dim)
+        kernel = _fused_quantize_kernel(dim, emit_dequant=emit_dequant)
         if kernel is None:
             return None, None
-        flat_k = mx.contiguous(keys).reshape(-1, dim)
-        flat_v = mx.contiguous(values).reshape(-1, dim)
-        rows = flat_k.shape[0]
+        shape = keys.shape[:-1]
+        rows = keys.shape[0] * keys.shape[1] * keys.shape[2]
         num_groups = dim // self.group_size
         packed_width = dim // Q4_GS32_VALUES_PER_WORD
+        norm_params = _get_norm_params(k_norm_eps if norm_k else 0.0)
+        template = [("Dim", dim), ("NormK", int(norm_k)), ("KeyType", keys.dtype)]
+        output_shapes = [
+            (rows, 2 * num_groups),
+            (rows, packed_width),
+            (rows, 2 * num_groups),
+            (rows, packed_width),
+        ]
+        output_dtypes = [mx.float16, mx.uint32, mx.float16, mx.uint32]
+        if emit_dequant:
+            template.append(("DeqType", deq_dtype))
+            output_shapes.extend([(rows, dim), (rows, dim)])
+            output_dtypes.extend([deq_dtype, deq_dtype])
         try:
-            k_norms, k_packed, v_norms, v_packed = kernel(
-                inputs=[flat_k, flat_v],
-                template=[("Dim", dim)],
-                output_shapes=[
-                    (rows, 2 * num_groups),
-                    (rows, packed_width),
-                    (rows, 2 * num_groups),
-                    (rows, packed_width),
-                ],
-                output_dtypes=[mx.float16, mx.uint32, mx.float16, mx.uint32],
+            outputs = kernel(
+                inputs=[keys, values, norm_params],
+                template=template,
+                output_shapes=output_shapes,
+                output_dtypes=output_dtypes,
                 grid=(dim * rows, 2, 1),
                 threadgroup=(dim, 1, 1),
             )
             if sig not in _FUSED_QUANTIZE_LAUNCHABLE:
-                mx.eval(k_norms, k_packed, v_norms, v_packed)
+                mx.eval(*outputs)
                 _FUSED_QUANTIZE_LAUNCHABLE[sig] = True
-            shape = keys.shape[:-1]
-            return (
-                TurboQuantMSEState(
-                    k_norms.reshape(*shape, 2 * num_groups),
-                    k_packed.reshape(*shape, packed_width),
-                ),
-                TurboQuantMSEState(
-                    v_norms.reshape(*shape, 2 * num_groups),
-                    v_packed.reshape(*shape, packed_width),
-                ),
+            k_norms, k_packed, v_norms, v_packed = outputs[:4]
+            ks = TurboQuantMSEState(
+                k_norms.reshape(*shape, 2 * num_groups),
+                k_packed.reshape(*shape, packed_width),
             )
+            vs = TurboQuantMSEState(
+                v_norms.reshape(*shape, 2 * num_groups),
+                v_packed.reshape(*shape, packed_width),
+            )
+            if emit_dequant:
+                return (
+                    ks,
+                    vs,
+                    outputs[4].reshape(*shape, dim),
+                    outputs[5].reshape(*shape, dim),
+                )
+            return ks, vs
         except (RuntimeError, ValueError) as error:
             if is_command_buffer_error(error):
                 raise
             _FUSED_QUANTIZE_LAUNCHABLE[sig] = False
             return None, None
 
-    def update_and_fetch(self, keys: mx.array, values: mx.array):
+    def update_and_fetch(
+        self,
+        keys: mx.array,
+        values: mx.array,
+        *,
+        k_norm_eps: float | None = None,
+        emit_dequant: bool = False,
+    ):
         self._ensure_codecs(keys, values)
-        new_keys, new_values = self._try_fused_kv_quantize(keys, values)
-        if new_keys is None:
+        self._pending_prefill_deq = None
+        prev = self.offset
+        n_new = keys.shape[2]
+        want_deq = bool(emit_dequant and prev == 0 and n_new > _MAX_VERIFY_Q_LEN)
+        fused = self._try_fused_kv_quantize(
+            keys, values, k_norm_eps=k_norm_eps, emit_dequant=want_deq
+        )
+        deq_pair = None
+        if fused[0] is not None:
+            if want_deq:
+                new_keys, new_values, dk, dv = fused
+                deq_pair = (dk, dv)
+            else:
+                new_keys, new_values = fused
+        else:
+            if k_norm_eps is not None:
+                keys = mx.fast.rms_norm(keys, None, k_norm_eps)
             new_keys = self.key_codec.quantize(keys)
             new_values = self.value_codec.quantize(values)
 
-        n_new = keys.shape[2]
-        prev = self.offset
         new_end = prev + n_new
         step = self.cache_step
 
         if self.keys is None:
-            alloc = ((new_end + step - 1) // step) * step
-            self.keys = _reserve_state_capacity_nd(new_keys, 0, alloc, step)
-            self.values = _reserve_state_capacity_nd(new_values, 0, alloc, step)
-            if alloc == n_new:
+            if n_new > 1024:
+                # Cold prefill: own the freshly produced packed buffers directly
+                # without allocating a larger buffer and copying into it.
                 self.keys = new_keys
                 self.values = new_values
             else:
-                _write_state_nd(self.keys, new_keys, 0)
-                _write_state_nd(self.values, new_values, 0)
+                alloc = ((new_end + step - 1) // step) * step
+                self.keys = _reserve_state_capacity_nd(new_keys, 0, alloc, step)
+                self.values = _reserve_state_capacity_nd(new_values, 0, alloc, step)
+                if alloc == n_new:
+                    self.keys = new_keys
+                    self.values = new_values
+                else:
+                    _write_state_nd(self.keys, new_keys, 0)
+                    _write_state_nd(self.values, new_values, 0)
         else:
             self.keys = _reserve_state_capacity_nd(self.keys, prev, new_end, step)
             self.values = _reserve_state_capacity_nd(self.values, prev, new_end, step)
@@ -1745,7 +1869,9 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
             _write_state_nd(self.values, new_values, prev)
 
         self.offset = new_end
-        if n_new > 16:
+        if deq_pair is not None:
+            self._pending_prefill_deq = (deq_pair[0], deq_pair[1], new_end)
+        elif n_new > 16:
             mx.eval(self.keys, self.values)
         ks = _slice_state_nd(self.keys, new_end)
         vs = _slice_state_nd(self.values, new_end)
@@ -1838,13 +1964,24 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
             if fused is not None:
                 return fused
 
-        # Prefill or fallback: dequantize directly to query dtype and run SDPA.
-        # Use MLX's fused O(L)-memory SDPA for string/None masks so long prefills
-        # (16K/32K+) do not fall back to _MAX_SCORE_ELEMENTS row tiling.
-        dk = self.key_codec.dequantize(keys_state, queries.dtype)
-        dv = self.value_codec.dequantize(values_state, queries.dtype)
+        # Prefill or fallback: reuse dequantized K/V emitted during the fused
+        # quantize pass on cold prefill, otherwise dequantize directly to query
+        # dtype and run MLX's fused O(L)-memory SDPA.
+        pending = self._pending_prefill_deq
+        self._pending_prefill_deq = None
+        tokens = _state_length(keys_state)
+        if (
+            pending is not None
+            and pending[2] == tokens
+            and pending[0].dtype == queries.dtype
+            and queries.shape[-2] == tokens
+        ):
+            dk, dv = pending[0], pending[1]
+        else:
+            dk = self.key_codec.dequantize(keys_state, queries.dtype)
+            dv = self.value_codec.dequantize(values_state, queries.dtype)
         effective_mask = self._attention_mask(
-            mask, queries.shape[-2], _state_length(keys_state)
+            mask, queries.shape[-2], tokens
         )
         if (
             mx.default_device() == mx.gpu
@@ -1852,7 +1989,7 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
             and self.key_codec.dim == self.value_codec.dim
             and self.key_codec.dim in (64, 72, 80, 96, 128, 256)
             and (effective_mask is None or isinstance(effective_mask, str))
-            and queries.shape[-2] <= _state_length(keys_state)
+            and queries.shape[-2] <= tokens
             and queries.shape[-3] % keys_state.norms.shape[-3] == 0
         ):
             fused_sinks = None if sinks is None else sinks.astype(queries.dtype)
@@ -1865,13 +2002,8 @@ class Q4Gs32Zpf16KVCache(TurboQuantKVCache):
                 sinks=fused_sinks,
                 force_fused=True,
             )
-            mx.eval(out)
-            out = mx.array(out)
-            mx.eval(out)
             return out
-        out = self._portable_attention(queries, dk, dv, scale, mask, sinks)
-        mx.eval(out)
-        return mx.array(out)
+        return self._portable_attention(queries, dk, dv, scale, mask, sinks)
 
     decode_attention = attention
     prefill_attention = attention
@@ -1909,17 +2041,30 @@ class BatchQ4Gs32Zpf16KVCache(BatchTurboQuantKVCache, Q4Gs32Zpf16KVCache):
         self._phys_end = self.offset
         self.offset = self._phys_end - self.left_padding
 
-    def update_and_fetch(self, keys: mx.array, values: mx.array):
+    def update_and_fetch(
+        self,
+        keys: mx.array,
+        values: mx.array,
+        *,
+        k_norm_eps: float | None = None,
+        emit_dequant: bool = False,
+    ):
         if isinstance(self.offset, int):
-            return Q4Gs32Zpf16KVCache.update_and_fetch(self, keys, values)
+            return Q4Gs32Zpf16KVCache.update_and_fetch(
+                self, keys, values, k_norm_eps=k_norm_eps, emit_dequant=emit_dequant
+            )
         if self._row_ends is not None:
+            if k_norm_eps is not None:
+                keys = mx.fast.rms_norm(keys, None, k_norm_eps)
             return self._update_rows(keys, values)
         T_new = keys.shape[2]
         int_offset = self._phys_end
         self.offset += T_new
         saved_offset = self.offset
         self.offset = int_offset
-        result = Q4Gs32Zpf16KVCache.update_and_fetch(self, keys, values)
+        result = Q4Gs32Zpf16KVCache.update_and_fetch(
+            self, keys, values, k_norm_eps=k_norm_eps, emit_dequant=emit_dequant
+        )
         self.offset = saved_offset
         self._phys_end = int_offset + T_new
         return result
