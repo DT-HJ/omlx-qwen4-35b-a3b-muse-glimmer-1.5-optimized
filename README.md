@@ -106,7 +106,7 @@ memory, base version, and harness); do not read them as a scaling factor.
 - **Peak memory** is the maximum **MLX-reported** memory over both passes. It is
   not system-wide and not directly comparable to the `phys_footprint` figure
   above.
-- Only the two configurations below were measured for this section.
+- Only the two configurations below are reported here.
 
 ### Same-length code input
 
