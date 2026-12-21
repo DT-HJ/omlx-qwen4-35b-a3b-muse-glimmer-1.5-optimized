@@ -62,6 +62,14 @@ DFlash-2 is not bit-identical to single-token decode: batch verify (`M>1`)
 changes reduction order, and near-tie argmax flips at the BF16 1-ULP level
 occur (also with BF16 KV); no quality impact was measured.
 
+One upstream-template caveat: the Glimmer 1.5 chat template injects the
+current date (`current_date`, defaulting to `strftime_now`) near the very front
+of the prompt, in the system header. A session that crosses midnight therefore
+changes its prefix and loses the whole prefix cache on the first request of the
+new day. If that matters, remove the automatic date from your local copy of
+`chat_template.jinja`, or pin `current_date` via `chat_template_kwargs`. This
+fork does not modify the checkpoint template.
+
 ### Qwen4-35B-A3B (`oQ8e-mtp`, QAT NVFP4 KV + compact FP8 indexer)
 
 Recorded on M5 Max 40-core, 128 GiB with `oMLX 0.8.6rc1` + Qwen4 NVFP4/FP8
