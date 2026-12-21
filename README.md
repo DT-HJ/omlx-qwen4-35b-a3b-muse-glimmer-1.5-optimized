@@ -28,7 +28,7 @@ logging, weight-override sidecars) are intentionally excluded.
 | Muse Glimmer 1.5 | Fix: `dflash_draft_quant_enabled: false` was ignored and the QAT W4A16 DFlash-2 drafter was requantized on load | Included |
 | Common A8 prefill | Stage-A quantize fusion (`Qa` permutation + scale transpose), Q5/Q6 bit-extraction specialization | Included |
 | Common | Sliding-window attention uses native SDPA `window_size` instead of a dense bool mask; wrapper-order guard so a late Q4 patch cannot silently shadow the A8 wrapper | Included |
-| Muse Glimmer 1.5 | Fused FP32-internal Metal kernels for centered RMSNorm, MLP residual transitions, and `qk_norm` scaling (`4.10×` over `@mx.compile`; teacher-forced mean KL `3.82e-4`, `72/72` top-1 match) | Included |
+| Muse Glimmer 1.5 | Fused FP32-internal Metal kernels for centered RMSNorm, MLP residual transitions, and `qk_norm` scaling, gated to `>= 64` token rows (`_FUSED_NORM_MIN_ROWS = 64`) with `@mx.compile` fallback below that threshold | Included (upstream PR jundot/omlx#6795) |
 
 ## Measured improvements
 
@@ -43,7 +43,7 @@ Prefill/decode in `tok/s`.
 | Prefill 2K (A8 routing only) | 1,035.8 | 1,474.9 | **1.42×** |
 | Prefill 8K (A8 routing only) | 754.1 | 1,158.9 | **1.54×** |
 | Prefill 8K / 32K (native sliding-window SDPA, incremental) | — | — | **+4.0% / +6.1%** |
-| Prefill 2K / 8K (fused FP32 RMSNorm/residual/qk-scale, incremental) | 1,555.8 / 1,412.8 | 1,733.4 / 1,563.6 | **+11.4% / +10.7%** |
+| Prefill 2K / 4K / 8K / 16K / 32K / 64K (fused FP32 RMSNorm/residual/qk-scale, `oQ4e`, server ABBA `n=4`, `_FUSED_NORM_MIN_ROWS=64`) | 1.382 / 2.569 / 5.054 / 10.500 / 22.925 / 48.687 s | 1.293 / 2.379 / 4.834 / 9.743 / 21.010 / 45.960 s | **+6.9% / +8.0% / +4.6% / +7.8% / +9.1% / +5.9%** (64K peak `-260.03 MiB`, `-1.13%`; decode `c=1..8` `-0.2%` to `+1.1%`; M4 Max `2K–16K` `+2.0%` to `+4.4%`, `c=1` decode `+0.02%`, 16K peak `-80.06 MiB`) |
 | **Prefill 2K, full fork stack E2E** (`chunk=2048`) | 1,035.8 | **1,563.3** (`1.310 s`) | **1.51×** |
 | **Prefill 8K, full fork stack E2E** (`chunk=2048`) | 754.1 | **1,606.6** (`5.099 s`) | **2.13×** |
 | **Prefill 32K, full fork stack E2E** (`chunk=2048`) | — | **1,314.3** (`24.931 s`) | full-stack baseline |

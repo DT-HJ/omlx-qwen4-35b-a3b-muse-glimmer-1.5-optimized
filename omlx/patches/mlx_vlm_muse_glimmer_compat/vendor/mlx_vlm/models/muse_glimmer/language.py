@@ -230,12 +230,45 @@ def _norm_params(*vals: float) -> mx.array:
     return arr
 
 
+_FUSED_NORM_MIN_ROWS = 64
+
+
+@mx.compile
+def _prepare_mlp_input_ref(
+    residual: mx.array,
+    attention_output: mx.array,
+    post_attention_weight: mx.array,
+    pre_feedforward_weight: mx.array,
+    post_attention_eps: float,
+    pre_feedforward_eps: float,
+) -> tuple[mx.array, mx.array]:
+    hidden_states = residual + _centered_rms_norm_ref(
+        attention_output, post_attention_weight, post_attention_eps
+    )
+    mlp_input = _centered_rms_norm_ref(
+        hidden_states, pre_feedforward_weight, pre_feedforward_eps
+    )
+    return hidden_states, mlp_input
+
+
+@mx.compile
+def _finish_mlp_ref(
+    residual: mx.array,
+    mlp_output: mx.array,
+    post_feedforward_weight: mx.array,
+    post_feedforward_eps: float,
+) -> mx.array:
+    return residual + _centered_rms_norm_ref(
+        mlp_output, post_feedforward_weight, post_feedforward_eps
+    )
+
+
 def _centered_rms_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
-    tname = _metal_tname(x.dtype) if mx.default_device() == mx.gpu else None
-    if tname is None or weight.dtype != x.dtype:
-        return _centered_rms_norm_ref(x, weight, eps)
     dim = x.shape[-1]
     rows = x.size // dim
+    tname = _metal_tname(x.dtype) if mx.default_device() == mx.gpu else None
+    if tname is None or weight.dtype != x.dtype or rows < _FUSED_NORM_MIN_ROWS:
+        return _centered_rms_norm_ref(x, weight, eps)
     tg = _get_norm_tg(dim)
     out = _make_centered_rms_kernel(tname)(
         inputs=[mx.contiguous(x).reshape(rows, dim), mx.contiguous(weight), _norm_params(dim, eps)],
@@ -255,22 +288,24 @@ def _prepare_mlp_input(
     post_attention_eps: float,
     pre_feedforward_eps: float,
 ) -> tuple[mx.array, mx.array]:
+    dim = residual.shape[-1]
+    rows = residual.size // dim
     tname = _metal_tname(residual.dtype) if mx.default_device() == mx.gpu else None
     if (
         tname is None
+        or rows < _FUSED_NORM_MIN_ROWS
         or attention_output.dtype != residual.dtype
         or post_attention_weight.dtype != residual.dtype
         or pre_feedforward_weight.dtype != residual.dtype
     ):
-        hidden_states = residual + _centered_rms_norm_ref(
-            attention_output, post_attention_weight, post_attention_eps
+        return _prepare_mlp_input_ref(
+            residual,
+            attention_output,
+            post_attention_weight,
+            pre_feedforward_weight,
+            post_attention_eps,
+            pre_feedforward_eps,
         )
-        mlp_input = _centered_rms_norm_ref(
-            hidden_states, pre_feedforward_weight, pre_feedforward_eps
-        )
-        return hidden_states, mlp_input
-    dim = residual.shape[-1]
-    rows = residual.size // dim
     tg = _get_norm_tg(dim)
     hs, mi = _make_prep_mlp_kernel(tname)(
         inputs=[
@@ -294,17 +329,18 @@ def _finish_mlp(
     post_feedforward_weight: mx.array,
     post_feedforward_eps: float,
 ) -> mx.array:
+    dim = residual.shape[-1]
+    rows = residual.size // dim
     tname = _metal_tname(residual.dtype) if mx.default_device() == mx.gpu else None
     if (
         tname is None
+        or rows < _FUSED_NORM_MIN_ROWS
         or mlp_output.dtype != residual.dtype
         or post_feedforward_weight.dtype != residual.dtype
     ):
-        return residual + _centered_rms_norm_ref(
-            mlp_output, post_feedforward_weight, post_feedforward_eps
+        return _finish_mlp_ref(
+            residual, mlp_output, post_feedforward_weight, post_feedforward_eps
         )
-    dim = residual.shape[-1]
-    rows = residual.size // dim
     tg = _get_norm_tg(dim)
     out = _make_finish_mlp_kernel(tname)(
         inputs=[
@@ -322,11 +358,12 @@ def _finish_mlp(
 
 
 def _qk_norm_scaled(x: mx.array, eps: float, scale: float) -> mx.array:
-    tname = _metal_tname(x.dtype) if mx.default_device() == mx.gpu else None
-    if tname is None:
-        return (mx.fast.rms_norm(x, None, eps).astype(mx.float32) * scale).astype(x.dtype)
     dim = x.shape[-1]
     rows = x.size // dim
+    tokens = x.size // (x.shape[-2] * dim) if x.ndim >= 3 else rows
+    tname = _metal_tname(x.dtype) if mx.default_device() == mx.gpu else None
+    if tname is None or tokens < _FUSED_NORM_MIN_ROWS:
+        return (mx.fast.rms_norm(x, None, eps).astype(mx.float32) * scale).astype(x.dtype)
     tg = _get_norm_tg(dim)
     out = _make_qk_scale_norm_kernel(tname)(
         inputs=[mx.contiguous(x).reshape(rows, dim), _norm_params(dim, eps, scale)],

@@ -1129,7 +1129,29 @@ def test_fused_centered_rmsnorm_and_qk_scale_match_reference():
 
     for dtype in (mx.bfloat16, mx.float16):
         max_tol = 0.03125 if dtype == mx.bfloat16 else 1e-2
-        for shape in ((1, 1, 256), (2, 16, 6656)):
+        # Decode shapes (< _FUSED_NORM_MIN_ROWS) fall back to the compiled reference path.
+        for shape in ((1, 1, 256), (1, 8, 6656)):
+            dim = shape[-1]
+            x = mx.random.normal(shape).astype(dtype)
+            res = mx.random.normal(shape).astype(dtype)
+            ao = mx.random.normal(shape).astype(dtype)
+            w1 = mx.random.normal((dim,)).astype(dtype) * 0.1
+            w2 = mx.random.normal((dim,)).astype(dtype) * 0.1
+
+            got_n = muse_lang._centered_rms_norm(x, w1, eps1)
+            ref_n = muse_lang._centered_rms_norm_ref(x, w1, eps1)
+            got_hs, got_mi = muse_lang._prepare_mlp_input(res, ao, w1, w2, eps1, eps2)
+            ref_hs, ref_mi = muse_lang._prepare_mlp_input_ref(res, ao, w1, w2, eps1, eps2)
+            got_f = muse_lang._finish_mlp(res, ao, w1, eps1)
+            ref_f = muse_lang._finish_mlp_ref(res, ao, w1, eps1)
+            mx.eval(got_n, ref_n, got_hs, ref_hs, got_mi, ref_mi, got_f, ref_f)
+            assert bool(mx.array_equal(got_n, ref_n))
+            assert bool(mx.array_equal(got_hs, ref_hs))
+            assert bool(mx.array_equal(got_mi, ref_mi))
+            assert bool(mx.array_equal(got_f, ref_f))
+
+        # Prefill shapes (>= _FUSED_NORM_MIN_ROWS) execute the fused Metal kernels.
+        for shape in ((1, 64, 256), (2, 32, 6656)):
             dim = shape[-1]
             x = mx.random.normal(shape).astype(dtype)
             res = mx.random.normal(shape).astype(dtype)
