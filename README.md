@@ -26,10 +26,9 @@ logging, weight-override sidecars) are intentionally excluded.
 | Muse Glimmer 1.5 | A8 prefill routing for `muse_glimmer` through the QxA8 INT8-activation kernels (incl. Q6 tile classification, so mixed-bit builds route 416/416 projections; `lm_head` stays A16) | Included (upstream PR jundot/omlx#6672) |
 | Muse Glimmer 1.5 | Trained INT4 KV cache `q4_gs32_zpf16` (asymmetric INT4, group size 32, FP16 scale+zero-point) for the 13 global-attention layers, with fused quantize/decode/verify Metal kernels and prefix/SSD cache support | Included |
 | Muse Glimmer 1.5 | Fix: `dflash_draft_quant_enabled: false` was ignored and the QAT W4A16 DFlash-2 drafter was requantized on load | Included |
-| Common A8 prefill | Q5/Q6 large-K tile selection (`v806`), Stage-A quantize fusion (`Qa` permutation + scale transpose), Q5/Q6 bit-extraction specialization, Q8 large-K tile fix | Included |
+| Common A8 prefill | Stage-A quantize fusion (`Qa` permutation + scale transpose), Q5/Q6 bit-extraction specialization | Included |
 | Common | Sliding-window attention uses native SDPA `window_size` instead of a dense bool mask; wrapper-order guard so a late Q4 patch cannot silently shadow the A8 wrapper | Included |
 | Muse Glimmer 1.5 | Fused FP32-internal Metal kernels for centered RMSNorm, MLP residual transitions, and `qk_norm` scaling (`4.10×` over `@mx.compile`; teacher-forced mean KL `3.82e-4`, `72/72` top-1 match) | Included |
-| Muse Glimmer 1.5 | `skip_logits` support for cache-only prefill chunks (`_SKIP_LOGITS_MODEL_TYPES` + `LanguageModel.__call__` + `Model.__call__`), skipping `(B, M, 202048)` `lm_head` and softcap `tanh` graphs | Included |
 
 ## Measured improvements
 
@@ -45,7 +44,6 @@ Prefill/decode in `tok/s`.
 | Prefill 8K (A8 routing only) | 754.1 | 1,158.9 | **1.54×** |
 | Prefill 8K / 32K (native sliding-window SDPA, incremental) | — | — | **+4.0% / +6.1%** |
 | Prefill 2K / 8K (fused FP32 RMSNorm/residual/qk-scale, incremental) | 1,555.8 / 1,412.8 | 1,733.4 / 1,563.6 | **+11.4% / +10.7%** |
-| Prefill 32K (`skip_logits`, incremental vs lazy non-skip) | 1,260.6 | 1,317.0 | **+4.5%** (`+5.6%` vs `eval_all`) |
 | **Prefill 2K, full fork stack E2E** (`chunk=2048`) | 1,035.8 | **1,563.3** (`1.310 s`) | **1.51×** |
 | **Prefill 8K, full fork stack E2E** (`chunk=2048`) | 754.1 | **1,606.6** (`5.099 s`) | **2.13×** |
 | **Prefill 32K, full fork stack E2E** (`chunk=2048`) | — | **1,314.3** (`24.931 s`) | full-stack baseline |
