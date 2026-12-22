@@ -1,3 +1,180 @@
+# oMLX (QAT/QAD fork)
+
+A fork of [oMLX](https://github.com/jundot/omlx) whose purpose is an
+**optimal implementation matched to QAT/QAD trained formats**: when a model
+was quantization-aware trained with a specific weight, activation, or KV
+format, this fork runs that exact format instead of substituting a
+serving-time PTQ approximation.
+
+Currently covered:
+
+- **Qwen4-35B-A3B** — QAT NVFP4 KV cache + compact FP8 QSA indexer
+- **Muse Glimmer 1.5** — QAD INT4 weights, W4A8 (INT8-activation) prefill,
+  trained INT4 KV (`q4_gs32_zpf16`)
+
+The fork is periodically rebased onto upstream oMLX `main`. Current base:
+upstream `main` @ `ac72c2f8` (0.8.7). Operational-only commits (usage
+logging, weight-override sidecars) are intentionally excluded.
+
+> **Related research:** [1Cat-vLLM-Muse-Glimmer-Optimized](https://github.com/DT-HJ/1Cat-vLLM-Muse-Glimmer-Optimized) — Muse Glimmer 1.5 served in its trained NVFP4 format on NVIDIA Tesla V100 (SM70).
+
+## Changes vs upstream
+
+| Area | Change | Status |
+|---|---|---|
+| Qwen4-35B-A3B | QAT NVFP4 KV cache and FP8 indexer Metal/NAX kernels, fused FP8 indexer block scores, batch native top-k over 128K, non-NAX Steel NVFP4 QSA prefill kernel, 5-tensor SSD persistence for the NVFP4/FP8 KV state | Included (5 commits rebased onto `ac72c2f8`) |
+| Muse Glimmer 1.5 | A8 prefill routing for `muse_glimmer` through the QxA8 INT8-activation kernels (incl. Q6 tile classification, so mixed-bit builds route 416/416 projections; `lm_head` stays A16) | Included (upstream PR jundot/omlx#6672) |
+| Muse Glimmer 1.5 | Trained INT4 KV cache `q4_gs32_zpf16` (asymmetric INT4, group size 32, FP16 scale+zero-point) for the 13 global-attention layers, with fused quantize/decode/verify Metal kernels and prefix/SSD cache support | Included |
+| Muse Glimmer 1.5 | Fix: `dflash_draft_quant_enabled: false` was ignored and the QAT W4A16 DFlash-2 drafter was requantized on load | Included |
+| Common A8 prefill | Stage-A quantize fusion (`Qa` permutation + scale transpose), Q5/Q6 bit-extraction specialization | Included |
+| Common | Sliding-window attention uses native SDPA `window_size` instead of a dense bool mask; wrapper-order guard so a late Q4 patch cannot silently shadow the A8 wrapper | Included |
+| Muse Glimmer 1.5 | Fused FP32-internal Metal kernels for centered RMSNorm, MLP residual transitions, and `qk_norm` scaling, gated to `>= 64` token rows (`_FUSED_NORM_MIN_ROWS = 64`) with `@mx.compile` fallback below that threshold | Included (upstream PR jundot/omlx#6795) |
+
+## Measured improvements
+
+Measured on MacBook Pro, M5 Max 40-core GPU, 128 GB unified memory, against
+upstream oMLX 0.8.7 (`ac72c2f8`) with the same weights, unless noted.
+Prefill/decode in `tok/s`.
+
+### Muse Glimmer 1.5 (INT4 QAD weights)
+
+| Metric | Upstream / baseline | This fork | Change |
+|---|---:|---:|---:|
+| Prefill 2K (A8 routing only) | 1,035.8 | 1,474.9 | **1.42×** |
+| Prefill 8K (A8 routing only) | 754.1 | 1,158.9 | **1.54×** |
+| Prefill 8K / 32K (native sliding-window SDPA, incremental) | — | — | **+4.0% / +6.1%** |
+| Prefill 2K / 4K / 8K / 16K / 32K / 64K (fused FP32 RMSNorm/residual/qk-scale, `oQ4e`, server ABBA `n=4`, `_FUSED_NORM_MIN_ROWS=64`) | 1.382 / 2.569 / 5.054 / 10.500 / 22.925 / 48.687 s | 1.293 / 2.379 / 4.834 / 9.743 / 21.010 / 45.960 s | **+6.9% / +8.0% / +4.6% / +7.8% / +9.1% / +5.9%** (64K peak `-260.03 MiB`, `-1.13%`; decode `c=1..8` `-0.2%` to `+1.1%`; M4 Max `2K–16K` `+2.0%` to `+4.4%`, `c=1` decode `+0.02%`, 16K peak `-80.06 MiB`) |
+| **Prefill 2K, full fork stack E2E** (`chunk=2048`) | 1,035.8 | **1,563.3** (`1.310 s`) | **1.51×** |
+| **Prefill 8K, full fork stack E2E** (`chunk=2048`) | 754.1 | **1,606.6** (`5.099 s`) | **2.13×** |
+| **Prefill 32K, full fork stack E2E** (`chunk=2048`) | — | **1,314.3** (`24.931 s`) | full-stack baseline |
+| Decode, single token, 2K / 32K (BF16 KV vs fork, no DFlash) | ~29.7 (short) | 28.49 / 26.54 | bandwidth-bound |
+| Decode at 128K context (`q4_gs32_zpf16` vs BF16 KV) | 24.77 | 26.43 | **+6.7%** |
+| Decode with DFlash-2, avg over 6 prompts (greedy) | 31.42 (drafter off) | 84.79 | **2.70×** (drafter itself is upstream; this fork fixes its load-time requantization and verifies `q4_gs32_zpf16` combination) |
+| KV cache, 1Mi context | ~13.1 GiB (BF16) | **4.14 GiB** (`q4_gs32_zpf16`, 4,160 B/tok) | **0.31×** |
+
+Notes: A8 applies to prefill only; decode/verify and `lm_head` run A16.
+The trained KV grid is reproduced exactly; vs upstream `affine4` KV
+(3,536 B/token) `q4_gs32_zpf16` uses ~18% more bytes but matches the trained
+format and measures lower KL against a BF16-KV teacher. Greedy output under
+DFlash-2 is not bit-identical to single-token decode: batch verify (`M>1`)
+changes reduction order, and near-tie argmax flips at the BF16 1-ULP level
+occur (also with BF16 KV); no quality impact was measured.
+
+One upstream-template caveat: the Glimmer 1.5 chat template injects the
+current date (`current_date`, defaulting to `strftime_now`) near the very front
+of the prompt, in the system header. A session that crosses midnight therefore
+changes its prefix and loses the whole prefix cache on the first request of the
+new day. If that matters, remove the automatic date from your local copy of
+`chat_template.jinja`, or pin `current_date` via `chat_template_kwargs`. This
+fork does not modify the checkpoint template.
+
+### Qwen4-35B-A3B (`oQ8e-mtp`, QAT NVFP4 KV + compact FP8 indexer)
+
+Recorded on M5 Max 40-core, 128 GiB with `oMLX 0.8.6rc1` + Qwen4 NVFP4/FP8
+patches (`qwen4_ple_ssd_offload=true`, `a8_prefill_enabled=true`,
+`qwen4_qsa_kv_dtype="nvfp4"`, `qwen4_qsa_indexer_kv_dtype="auto"`).
+
+| Metric | Reference | This fork (NVFP4 + FP8 idx) | Notes |
+|---|---:|---:|---|
+| Prefill `8k` (~6.6K) | 5,186.1 (Splash `int8`) | **5,462.0** (`1.201 s`) | +5.3% vs Splash `int8` |
+| Prefill `32k` (~26.1K) | 4,841.5 (Splash `int8`) | **5,611.8** (`4.658 s`) | +15.9% vs Splash `int8` |
+| Prefill `64k` (~52.2K) | 4,651.7 (Splash `int8`) | **5,427.4** (`9.617 s`) | +16.7% vs Splash `int8` |
+| Prefill `128k` (~104.3K) | 4,326.8 (Splash `int8`) | **4,692.9** (`22.225 s`) | +8.5% vs Splash `int8` |
+| Decode (MTP, `oQ8e-mtp@a6ecad024f`) | — | **182.7** (code) / **158.0** (`8k`) / **126.8** (`32k`) / **138.2** (prose) | greedy |
+| KV + indexer, per token | 6,400 B (NVFP4 KV + BF16 indexer) | **6,080 B** (FP8 indexer keys) | **−5.0%**; 5.94 GiB at 1M context |
+| Peak memory (`phys_footprint`) at 128K | — | **42.35 GiB** (idle `37.80 GiB`) | PLE mmap |
+
+## Measured on Mac Studio M5 Ultra
+
+A separate measurement on different hardware. These numbers are **not
+comparable** with the M5 Max tables above (different chip, GPU core count,
+memory, base version, and harness); do not read them as a scaling factor.
+
+- **Hardware:** Mac Studio, M5 Ultra, 64-core GPU, 96 GiB unified memory.
+- **Date:** 2026-12-21.
+- **Software:** this fork at `3539bf7` (oMLX 0.8.7 base), MLX 0.32.5.
+- **Method:** the server's loaded model was unloaded first, then the
+  `EnginePool` and the built-in `admin.benchmark` `_run_single_test` were driven
+  directly. One request at a time, short warm-up, Python code corpus with a
+  fixed prefix, temperature 0, `top_p` 1, max 192 output tokens,
+  `prefill_step_size` 2,048, zero cache hits. 2K / 8K / 32K are exactly 2,048 /
+  8,192 / 32,768 tokens. Each length was run for **2 passes after a warm-up and
+  the table reports the second pass** (closer to repeated use; the first pass
+  pays one-time kernel preparation costs). Model load time is excluded.
+- **Peak memory** is the maximum **MLX-reported** memory over both passes. It is
+  not system-wide and not directly comparable to the `phys_footprint` figure
+  above.
+- Only the two configurations below are reported here.
+
+### Same-length code input
+
+Cells are prefill / decode in `tok/s`.
+
+| Configuration | 2K | 8K | 32K | 32K TTFT (s) | Peak (GiB) |
+|---|---:|---:|---:|---:|---:|
+| Muse Glimmer 1.5 INT4, this fork + DFlash | 2,452 / 159.3 | 2,428 / 128.4 | 2,260 / 75.6 | 14.50 | 21.10 |
+| Qwen4-35B-A3B `oQ8e-mtp` (reference), this fork + MTP | 8,557 / 195.7 | 8,423 / 231.6 | 8,610 / 223.5 | 3.81 | 38.95 |
+
+The first pass is much slower than the second (for example Glimmer + DFlash at
+2K decoded at 50.0 tok/s on pass 1 and 159.3 tok/s on pass 2), because of
+one-time preparation for new operation shapes and system state. With only two
+passes, do not rank near-equal results.
+
+### Six short prompts
+
+One run each, greedy decode in `tok/s`, arithmetic mean. The prompts are
+encoded directly with each model's tokenizer, without a chat template or a
+real agent system prompt.
+
+| Configuration | Mean decode (`tok/s`) |
+|---|---:|
+| Muse Glimmer 1.5 INT4, this fork + DFlash | 94.6 |
+| Qwen4-35B-A3B `oQ8e-mtp` (reference), this fork + MTP | 186.2 |
+
+### Long context (single run per length)
+
+Each length was measured once in a separate process. The Qwen4 `8k`/`32k`/
+`64k`/`128k` labels correspond to about 6.6K / 26.1K / 52.2K / 104.3K real
+input tokens, rounded to integers here. For Glimmer, 104,300 tokens and the full
+131,072-token window minus the 192-token output budget (130,880) were measured.
+
+| Configuration | Input tokens | Prefill (`tok/s`) | Decode (`tok/s`) | TTFT (s) | Peak (GiB) |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 `oQ8e-mtp` + MTP | 6,600 | 3,855.8 | 233.8 | 1.71 | 37.93 |
+| Qwen4 `oQ8e-mtp` + MTP | 26,100 | 6,612.4 | 197.0 | 3.95 | 38.87 |
+| Qwen4 `oQ8e-mtp` + MTP | 52,200 | 8,402.5 | 182.7 | 6.21 | 39.11 |
+| Qwen4 `oQ8e-mtp` + MTP | 104,300 | 7,912.9 | 172.3 | 13.18 | 39.52 |
+| Glimmer INT4 + DFlash | 104,300 | 1,838.9 | 38.2 | 56.72 | 21.43 |
+| Glimmer INT4 + DFlash | 130,880 | 1,726.3 | 55.4 | 75.82 | 21.52 |
+
+### Interpretation limits
+
+- The Qwen4 reference weights are the `oQ8e-mtp` revision `a6ecad024f`, the same
+  as in the section above, loaded only from a dedicated benchmark directory.
+- Fork settings: Glimmer INT4 uses A8 prefill and `q4_gs32_zpf16` KV on the 13
+  global layers, with requantization of the original DFlash-2 draft weights
+  turned off. Qwen4 uses PLE SSD offload, A8 prefill, NVFP4 KV, and the FP8
+  indexer.
+- Comparisons with the previously released app (0.8.6rc2 with its own
+  per-model settings) changed the version and several settings at the same
+  time, so **any difference against it is not attributed to this fork** and is
+  not reported here. Likewise, the ratio between speculative decoding on and
+  off inside this fork is not an app-change effect, since the previous app
+  already used speculative decoding.
+- This is a speed test only. It does not evaluate code-execution success,
+  hallucination, multilingual mixing, or long-horizon planning accuracy, and
+  results depend on the generated content.
+
+## Models used
+
+| Model | Weights | Notes |
+|---|---|---|
+| Muse Glimmer 1.5 30B INT4 | [seudonym/Muse-Glimmer-1.5-30B-INT4-MLX-gs64](https://huggingface.co/seudonym/Muse-Glimmer-1.5-30B-INT4-MLX-gs64) | Bit-exact MLX repack of Meta's QAD checkpoint [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4); codes preserved, no re-quantization |
+| Muse Glimmer 1.5 DFlash-2 drafter | [seudonym/Muse-Glimmer-1.5-30B-INT4-DFlash2-MLX-gs64](https://huggingface.co/seudonym/Muse-Glimmer-1.5-30B-INT4-DFlash2-MLX-gs64) | Load with `dflash_draft_quant_enabled: false` |
+| Qwen4-35B-A3B (`oQ8e-mtp`) | [mlx-community/Qwen4-35B-A3B-oQ8e-mtp](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ8e-mtp) (`@a6ecad024f`) | Base weights [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B); 8-bit mixed affine + PLE `group_size=32` 128-way shards |
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
