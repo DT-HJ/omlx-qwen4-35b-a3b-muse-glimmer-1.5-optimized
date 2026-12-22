@@ -18,6 +18,9 @@ logging, weight-override sidecars) are intentionally excluded.
 
 > **Related research:** [1Cat-vLLM-Muse-Glimmer-Optimized](https://github.com/DT-HJ/1Cat-vLLM-Muse-Glimmer-Optimized) — Muse Glimmer 1.5 served in its trained NVFP4 format on NVIDIA Tesla V100 (SM70).
 
+> **Note:** the change list and measurements below describe an earlier revision of
+> this fork and have not been updated or re-measured for the current code.
+
 ## Changes vs upstream
 
 | Area | Change | Status |
