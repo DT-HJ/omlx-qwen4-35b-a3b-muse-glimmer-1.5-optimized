@@ -326,25 +326,6 @@ class QuantizedKVCache(_BaseCache):
 
         self.offset += num_steps
 
-        if (
-            self.mode == "nvfp4"
-            and self.group_size == 16
-            and self.bits == 4
-            and len(self.keys) == 2
-        ):
-            from .qsa_nax import quantize_kv_nvfp4_fused
-
-            kw, ks, vw, vs = quantize_kv_nvfp4_fused(keys, values)
-            if prev == 0 and self.keys[0].shape[-2] == num_steps:
-                self.keys = (kw, ks)
-                self.values = (vw, vs)
-                return self.keys, self.values
-            self.keys[0][..., prev : self.offset, :] = kw
-            self.keys[1][..., prev : self.offset, :] = ks
-            self.values[0][..., prev : self.offset, :] = vw
-            self.values[1][..., prev : self.offset, :] = vs
-            return tree_map(lambda x: x[..., : self.offset, :], (self.keys, self.values))
-
         keys = _quantize_kv_tensor(
             keys, group_size=self.group_size, bits=self.bits, mode=self.mode
         )
@@ -517,17 +498,13 @@ class KVCache(_BaseCache):
         cache.offset = self.offset
         return cache
 
-    def to_quantized(
-        self, group_size: int = 64, bits: int = 4, mode: str = "affine"
-    ) -> QuantizedKVCache:
-        quant_cache = QuantizedKVCache(group_size=group_size, bits=bits, mode=mode)
+    def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
+        quant_cache = QuantizedKVCache(group_size=group_size, bits=bits)
         quant_cache.offset = self.offset
         if self.keys is not None:
-            quant_cache.keys = _quantize_kv_tensor(
-                self.keys, group_size=group_size, bits=bits, mode=mode
-            )
-            quant_cache.values = _quantize_kv_tensor(
-                self.values, group_size=group_size, bits=bits, mode=mode
+            quant_cache.keys = mx.quantize(self.keys, group_size=group_size, bits=bits)
+            quant_cache.values = mx.quantize(
+                self.values, group_size=group_size, bits=bits
             )
         return quant_cache
 
@@ -2223,10 +2200,10 @@ class BatchQuantizedKVCache(_BaseCache):
         k_rows = [_row(c, "keys") for c in caches]
         v_rows = [_row(c, "values") for c in caches]
         out.keys = tuple(
-            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(3)
+            mx.concatenate([r[i] for r in k_rows], axis=0) for i in range(len(k_rows[0]))
         )
         out.values = tuple(
-            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(3)
+            mx.concatenate([r[i] for r in v_rows], axis=0) for i in range(len(v_rows[0]))
         )
         out.offset = mx.array(lengths, dtype=mx.int32)
         out.left_padding = mx.array(left_padding, dtype=mx.int32)

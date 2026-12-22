@@ -200,11 +200,14 @@ def validate_ane_prefill(settings: dict, model_type: str | None) -> None:
                 raise ValueError(f"K2 ANE prefill cannot be combined with {name}.")
 
 
+QSA_UNIFORM_SCHEMES = ("affine4", "affine8", "nvfp4")
+
+
 def qsa_quant_params(scheme: str, bits: float) -> tuple[int, int, str]:
     """``(group_size, bits, mode)`` of a uniform Qwen4 QSA KV scheme."""
     if scheme == "nvfp4":
         return 16, 4, "nvfp4"
-    return 64, int(round(bits)), "affine"
+    return 64, int(round(float(bits))), "affine"
 
 
 def validate_kv_compression_settings(scheme: str, bits: float) -> None:
@@ -432,7 +435,7 @@ class ModelSettings:
         guided_grammar_enabled: Whether a default guided grammar is active.
         guided_grammar: Default EBNF grammar for constrained decoding.
         turboquant_kv_enabled: Enable KV cache compression.
-        turboquant_kv_scheme: Cache format: "turboquant", "affine4", or "affine8".
+        turboquant_kv_scheme: Cache format: "turboquant", "affine4", "affine8", or "nvfp4" (Qwen4 QSA layers only).
         turboquant_kv_bits: Cache bit depth (2/2.5/3/3.5/4/6/8); affine formats require their named depth.
         turboquant_skip_last: Skip last KVCache layer to prevent corruption.
         qwen35_ane_prefill_enabled: Enable ANE/GPU prompt processing for a
@@ -565,6 +568,11 @@ class ModelSettings:
     # through mmap. The runtime may force this on when resident loading cannot
     # fit under the configured model-memory ceiling but mmap loading can.
     qwen4_ple_ssd_offload: bool = False
+    # Qwen4-Exp only: QSA indexer cache representation (opt-in compact FP8
+    # block bank). "auto" selects "fp8" when turboquant_kv_scheme == "nvfp4"
+    # and "bf16" otherwise; "bf16" preserves raw BF16 indexer history;
+    # "fp8" forces compact FP8 E4M3FN compressed block keys.
+    qwen4_qsa_indexer_kv_dtype: str = "auto"
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
@@ -760,6 +768,13 @@ class ModelSettings:
             validate_kv_compression_settings(
                 self.turboquant_kv_scheme, self.turboquant_kv_bits
             )
+        normalized_idx = str(self.qwen4_qsa_indexer_kv_dtype or "auto").strip().lower()
+        if normalized_idx not in ("auto", "bf16", "fp8"):
+            raise ValueError(
+                "qwen4_qsa_indexer_kv_dtype must be 'auto', 'bf16', or 'fp8', "
+                f"got {self.qwen4_qsa_indexer_kv_dtype!r}"
+            )
+        self.qwen4_qsa_indexer_kv_dtype = normalized_idx
         # Native MTP is mutually exclusive with DFlash (also speculative).
         # Reject the combo at construction time so the conflict surfaces in
         # the admin UI / API rather than at model load. TurboQuant KV is

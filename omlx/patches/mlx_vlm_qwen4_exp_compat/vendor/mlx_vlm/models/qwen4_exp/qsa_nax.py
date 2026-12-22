@@ -65,6 +65,106 @@ _ATTN_HEADER = r"""
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
+
+// Exact FP4 E2M1 nibble -> half (matches MLX fp_quantized.h and vLLM _e2m1_to_fp16).
+inline half qsa_e2m1_to_half(uint nib) {
+    half v = as_type<half>(ushort((nib & 7u) << 9)) * 16384.0h;
+    return (nib & 8u) ? -v : v;
+}
+
+// Exact signed FP8 E4M3FN byte -> half (0/256 mismatches vs mx.from_fp8).
+inline half qsa_e4m3_signed_to_half(uchar bits) {
+    if ((bits & 0x7Fu) == 0x7Fu) {
+        return half(NAN);
+    }
+    half v = as_type<half>(ushort((bits & 127u) << 7)) * 256.0h;
+    return (bits & 128u) ? -v : v;
+}
+
+// Positive FP8 E4M3FN NVFP4 block scale -> half (with 0x7F NaN propagation).
+inline half qsa_e4m3_pos_to_half(uchar bits) {
+    if ((bits & 0x7Fu) == 0x7Fu) {
+        return half(NAN);
+    }
+    return as_type<half>(ushort((bits & 127u) << 7)) * 256.0h;
+}
+
+// Folded scale (256 * 16384 = 2^22) for single-multiply E2M1 unpack.
+inline float qsa_e4m3_scale_14(uchar bits) {
+    if ((bits & 0x7Fu) == 0x7Fu) {
+        return NAN;
+    }
+    return float(as_type<half>(ushort((bits & 127u) << 7))) * 4194304.0f;
+}
+
+inline bfloat qsa_nvfp4_unpack_bf16(uint nib, float s_14) {
+    const float mag = float(as_type<half>(ushort((nib & 7u) << 9)));
+    return bfloat(((nib & 8u) ? -s_14 : s_14) * mag);
+}
+
+inline float qsa_nvfp4_mag_raw(uint nib) {
+    const float mag = float(as_type<half>(ushort((nib & 7u) << 9)));
+    return (nib & 8u) ? -mag : mag;
+}
+
+// Round-to-nearest-even positive finite float in [2^-9, 448.0] -> FP8 E4M3FN byte.
+inline uchar qsa_f32_to_e4m3_pos(float x) {
+    if (x < 0.015625f) {
+        uint m = uint(rint(x * 512.0f));
+        m = clamp(m, 1u, 8u);
+        return uchar(m == 8u ? 0x08u : m);
+    }
+    uint u = as_type<uint>(x);
+    int e_fp8 = int((u >> 23) & 0xFFu) - 120;
+    uint mant = u & 0x7FFFFFu;
+    uint lsb = (mant >> 20) & 1u;
+    uint sticky = mant & 0x7FFFFu;
+    uint inc = ((mant & 0x80000u) != 0u && (sticky != 0u || lsb != 0u)) ? 1u : 0u;
+    uint code = ((uint(e_fp8) << 3) | (mant >> 20)) + inc;
+    return uchar(min(code, 0x7Eu));
+}
+"""
+
+_NVFP4_PLAIN_HEADER = r"""
+using namespace metal;
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+inline half qsa_e2m1_to_half(uint nib) {
+    half v = as_type<half>(ushort((nib & 7u) << 9)) * 16384.0h;
+    return (nib & 8u) ? -v : v;
+}
+
+inline half qsa_e4m3_pos_to_half(uchar bits) {
+    if ((bits & 0x7Fu) == 0x7Fu) {
+        return half(NAN);
+    }
+    return as_type<half>(ushort((bits & 127u) << 7)) * 256.0h;
+}
+
+inline float qsa_e4m3_scale_14(uchar bits) {
+    return float(as_type<half>(ushort((bits & 127u) << 7))) * 4194304.0f;
+}
+
+inline float qsa_nvfp4_mag_raw(uint nib) {
+    const float mag = float(as_type<half>(ushort((nib & 7u) << 9)));
+    return (nib & 8u) ? -mag : mag;
+}
+
+inline uchar qsa_f32_to_e4m3_pos(float x) {
+    if (x < 0.015625f) {
+        uint m = uint(rint(x * 512.0f));
+        m = clamp(m, 1u, 8u);
+        return uchar(m == 8u ? 0x08u : m);
+    }
+    uint u = as_type<uint>(x);
+    int e_fp8 = int((u >> 23) & 0xFFu) - 120;
+    uint mant = u & 0x7FFFFFu;
+    uint lsb = (mant >> 20) & 1u;
+    uint sticky = mant & 0x7FFFFu;
+    uint inc = ((mant & 0x80000u) != 0u && (sticky != 0u || lsb != 0u)) ? 1u : 0u;
+    uint code = ((uint(e_fp8) << 3) | (mant >> 20)) + inc;
+    return uchar(min(code, 0x7Eu));
+}
 """
 
 _ATTN_SOURCE = r"""
@@ -368,6 +468,404 @@ def _attn_kernel():
     )
 
 
+_ATTN_Q8_SOURCE = r"""
+    // Grid: (query, KV head); 2 simdgroups: sg = which 128-dim half of D.
+    // On-chip affine 8-bit (group_size=64) dequantization of packed K/V:
+    //   w: [1, KVH, kL, 64] uint32 (= [1, KVH, kL, 256] uchar little-endian)
+    //   s, b: [1, KVH, kL, 4] bfloat16 (4 groups of 64 dims)
+    // Each lane's 8-element fragment load (fcol = 2 * fn in {0, 8, 16, 24})
+    // lies entirely inside a single 64-dim quantization group.
+    constexpr int D = 256;
+    constexpr int TDH = 8;      // 16-wide head-dim fragments per half
+    constexpr int SB = 8;       // blocks (4 tokens each) per step: 32 keys
+    constexpr int PV_K = PV_TERMS == 2 ? 32 : 16;
+    threadgroup float xchg[2][8 * 32];
+
+    const int tq = int(threadgroup_position_in_grid.x);
+    const int kvh = int(threadgroup_position_in_grid.y);
+    const ushort dh = simdgroup_index_in_threadgroup;
+    const ushort lane = thread_index_in_simdgroup;
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+
+    const int q_offset = params[0];
+    const int kL = params[1];
+    const float scale2 = scale[0] * 1.44269504089f;
+    const int p = q_offset + tq;
+    const int complete = (p + 1) >> 2;
+    const int nsel = min(TOPK, complete);        // valid selected blocks
+    const int ntail = p + 1 - (complete << 2);   // 0..3 tail tokens
+    const int U = nsel + (ntail > 0 ? 1 : 0);    // blocks: selection, then tail
+    const int nsteps = (U + SB - 1) / SB;
+    const bool r1_ok = fm + 8 < GQA;             // row fm + 8 is a real head
+    const int h0 = kvh * GQA + fm;
+    const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
+
+    const int64_t sqh = int64_t(q_strides[1]), sql = int64_t(q_strides[2]);
+    const int64_t kw_row_bytes = int64_t(k_w_strides[2]) * 4;
+    const int64_t vw_row_bytes = int64_t(v_w_strides[2]) * 4;
+    const int64_t sks = int64_t(k_s_strides[2]), skb = int64_t(k_b_strides[2]);
+    const int64_t svs = int64_t(v_s_strides[2]), svb = int64_t(v_b_strides[2]);
+    const short fcol = 2 * fn;
+
+    const device uchar* kw_base = (const device uchar*)k_w
+        + int64_t(kvh) * int64_t(k_w_strides[1]) * 4 + dh * 128 + fcol;
+    const device uchar* vw_base = (const device uchar*)v_w
+        + int64_t(kvh) * int64_t(v_w_strides[1]) * 4 + dh * 128 + fcol;
+    const device bfloat* ks_base = (const device bfloat*)k_s + int64_t(kvh) * int64_t(k_s_strides[1]);
+    const device bfloat* kb_base = (const device bfloat*)k_b + int64_t(kvh) * int64_t(k_b_strides[1]);
+    const device bfloat* vs_base = (const device bfloat*)v_s + int64_t(kvh) * int64_t(v_s_strides[1]);
+    const device bfloat* vb_base = (const device bfloat*)v_b + int64_t(kvh) * int64_t(v_b_strides[1]);
+    const device bfloat* qp0 = (const device bfloat*)q + int64_t(h0) * sqh + int64_t(tq) * sql + dh * 128 + fcol;
+    const device bfloat* qp1 = (const device bfloat*)q + int64_t(h1) * sqh + int64_t(tq) * sql + dh * 128 + fcol;
+    const device int* blk = sel + size_t(tq) * TOPK;
+
+    constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 32, false, true, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk_op;
+    constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, PV_K, false, false, true, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv_op;
+    auto qa_ct = qk_op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    auto kb_ct = qk_op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+    using qa_t = metal::remove_addrspace_t<decltype(qa_ct)>;
+    using kb_t = metal::remove_addrspace_t<decltype(kb_ct)>;
+    auto pa_ct = pv_op.template get_left_input_cooperative_tensor<PT, bfloat, float>();
+    auto vb_ct = pv_op.template get_right_input_cooperative_tensor<PT, bfloat, float>();
+    using pa_t = metal::remove_addrspace_t<decltype(pa_ct)>;
+    using vb_t = metal::remove_addrspace_t<decltype(vb_ct)>;
+    auto of0 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of1 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of2 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    auto of3 = pv_op.template get_destination_cooperative_tensor<pa_t, vb_t, float>();
+    UNROLL for (short i = 0; i < 16; ++i) {
+      of0[i] = 0.0f;
+      of1[i] = 0.0f;
+      of2[i] = 0.0f;
+      of3[i] = 0.0f;
+    }
+    float max_s[2] = {-FLT_MAX, -FLT_MAX};
+    float sum_s[2] = {0.0f, 0.0f};
+
+    auto blk_at = [&](int u) -> int { return u < nsel ? blk[u] : complete; };
+    int nrow_b[4];
+    int ncol_n[2];
+    auto fetch = [&](int u0) {
+      UNROLL for (short r = 0; r < 4; ++r) {
+        const int u = u0 + ((16 * (r >> 1) + fm + 8 * (r & 1)) >> 2);
+        nrow_b[r] = u < U ? blk_at(u) : 0;
+      }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        const int u = u0 + 4 * f + (fn >> 2);
+        ncol_n[f] = u < nsel ? 4 : (u < U ? ntail : 0);
+      }
+    };
+    fetch(0);
+
+    for (int step = 0; step < nsteps; ++step) {
+      int64_t krow[4];
+      UNROLL for (short r = 0; r < 4; ++r) {
+        krow[r] = int64_t(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
+      }
+      int nvis[2];
+      UNROLL for (short f = 0; f < 2; ++f) {
+        nvis[f] = ncol_n[f];
+      }
+      if (step + 1 < nsteps) {
+        fetch((step + 1) * SB);
+      }
+
+      // S = Q K^T over this half of D with on-chip Q8 dequantization.
+      auto s_ct = qk_op.template get_destination_cooperative_tensor<qa_t, kb_t, float>();
+      UNROLL for (short i = 0; i < 16; ++i) {
+        s_ct[i] = 0.0f;
+      }
+      float ks[4], kbias[4];
+      UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
+        const short g = dh * 2 + (jj >> 1);
+        if ((jj & 1) == 0) {
+          UNROLL for (short r = 0; r < 4; ++r) {
+            ks[r] = float(ks_base[krow[r] * sks + g]);
+            kbias[r] = float(kb_base[krow[r] * skb + g]);
+          }
+        }
+        const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
+        const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
+        const vec<uchar, 8> q0 = *(const device vec<uchar, 8>*)(kw_base + krow[0] * kw_row_bytes + 32 * jj);
+        const vec<uchar, 8> q1 = *(const device vec<uchar, 8>*)(kw_base + krow[1] * kw_row_bytes + 32 * jj);
+        const vec<uchar, 8> q2 = *(const device vec<uchar, 8>*)(kw_base + krow[2] * kw_row_bytes + 32 * jj);
+        const vec<uchar, 8> q3 = *(const device vec<uchar, 8>*)(kw_base + krow[3] * kw_row_bytes + 32 * jj);
+        UNROLL for (short j = 0; j < 4; ++j) {
+          qa_ct[j] = qa[j];
+          qa_ct[4 + j] = qb[j];
+          qa_ct[8 + j] = qa[4 + j];
+          qa_ct[12 + j] = qb[4 + j];
+          kb_ct[j] = bfloat(float(q0[j]) * ks[0] + kbias[0]);
+          kb_ct[4 + j] = bfloat(float(q1[j]) * ks[1] + kbias[1]);
+          kb_ct[8 + j] = bfloat(float(q2[j]) * ks[2] + kbias[2]);
+          kb_ct[12 + j] = bfloat(float(q3[j]) * ks[3] + kbias[3]);
+          kb_ct[16 + j] = bfloat(float(q0[4 + j]) * ks[0] + kbias[0]);
+          kb_ct[20 + j] = bfloat(float(q1[4 + j]) * ks[1] + kbias[1]);
+          kb_ct[24 + j] = bfloat(float(q2[4 + j]) * ks[2] + kbias[2]);
+          kb_ct[28 + j] = bfloat(float(q3[4 + j]) * ks[3] + kbias[3]);
+        }
+        qk_op.run(qa_ct, kb_ct, s_ct);
+      }
+      vec<float, 8> s[2];
+      UNROLL for (short i = 0; i < 8; ++i) {
+        s[0][i] = s_ct[i];
+        s[1][i] = s_ct[8 + i];
+      }
+
+      UNROLL for (short f = 0; f < 2; ++f) {
+        threadgroup float* mine = xchg[dh];
+        const threadgroup float* peer = xchg[1 - dh];
+        UNROLL for (short i = 0; i < 8; ++i) {
+          mine[lane * 8 + i] = s[f][i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (short i = 0; i < 8; ++i) {
+          s[f][i] += peer[lane * 8 + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+
+      UNROLL for (short f = 0; f < 2; ++f) {
+        UNROLL for (short j = 0; j < 4; ++j) {
+          const bool ok = j < nvis[f];
+          s[f][j] = ok ? s[f][j] * scale2 : -INFINITY;
+          s[f][4 + j] = ok ? s[f][4 + j] * scale2 : -INFINITY;
+        }
+      }
+      float factor[2];
+      UNROLL for (short i = 0; i < 2; ++i) {
+        float m = -INFINITY;
+        UNROLL for (short f = 0; f < 2; ++f) {
+          m = max(m, max(max(s[f][4 * i], s[f][4 * i + 1]), max(s[f][4 * i + 2], s[f][4 * i + 3])));
+        }
+        m = max(m, simd_shuffle_xor(m, ushort(1)));
+        m = max(m, simd_shuffle_xor(m, ushort(8)));
+        const float new_max = max(max_s[i], m);
+        float rs = 0.0f;
+        UNROLL for (short f = 0; f < 2; ++f) {
+          UNROLL for (short j = 0; j < 4; ++j) {
+            s[f][4 * i + j] = fast::exp2(s[f][4 * i + j] - new_max);
+            rs += s[f][4 * i + j];
+          }
+        }
+        rs += simd_shuffle_xor(rs, ushort(1));
+        rs += simd_shuffle_xor(rs, ushort(8));
+        factor[i] = fast::exp2(max_s[i] - new_max);
+        max_s[i] = new_max;
+        sum_s[i] = sum_s[i] * factor[i] + rs;
+      }
+      if (simd_any(factor[0] != 1.0f || factor[1] != 1.0f)) {
+        UNROLL for (short h = 0; h < 2; ++h) {
+          UNROLL for (short j = 0; j < 4; ++j) {
+            of0[8 * h + j] *= factor[0];
+            of0[8 * h + 4 + j] *= factor[1];
+            of1[8 * h + j] *= factor[0];
+            of1[8 * h + 4 + j] *= factor[1];
+            of2[8 * h + j] *= factor[0];
+            of2[8 * h + 4 + j] *= factor[1];
+            of3[8 * h + j] *= factor[0];
+            of3[8 * h + 4 + j] *= factor[1];
+          }
+        }
+      }
+      UNROLL for (short f = 0; f < 2; ++f) {
+        vec<PT, 8> pc[PV_TERMS];
+        {
+          vec<float, 8> rest = s[f];
+          UNROLL for (short tt = 0; tt < PV_TERMS; ++tt) {
+            UNROLL for (short i = 0; i < 8; ++i) {
+              const PT piece = PT(rest[i]);
+              pc[tt][i] = piece;
+              rest[i] -= float(piece);
+            }
+          }
+        }
+        float vs0, vbias0, vs1, vbias1;
+        UNROLL for (short id = 0; id < TDH; id += 2) {
+          const short g = dh * 2 + (id >> 2);
+          if ((id & 2) == 0) {
+            vs0 = float(vs_base[krow[2 * f] * svs + g]);
+            vbias0 = float(vb_base[krow[2 * f] * svb + g]);
+            vs1 = float(vs_base[krow[2 * f + 1] * svs + g]);
+            vbias1 = float(vb_base[krow[2 * f + 1] * svb + g]);
+          }
+          const vec<uchar, 8> qa_v = *(const device vec<uchar, 8>*)(vw_base + krow[2 * f] * vw_row_bytes + 16 * id);
+          const vec<uchar, 8> qb_v = *(const device vec<uchar, 8>*)(vw_base + krow[2 * f + 1] * vw_row_bytes + 16 * id);
+          UNROLL for (short j = 0; j < 4; ++j) {
+            const bfloat ra_lo = bfloat(float(qa_v[j]) * vs0 + vbias0);
+            const bfloat rb_lo = bfloat(float(qb_v[j]) * vs1 + vbias1);
+            const bfloat ra_hi = bfloat(float(qa_v[4 + j]) * vs0 + vbias0);
+            const bfloat rb_hi = bfloat(float(qb_v[4 + j]) * vs1 + vbias1);
+            vb_ct[j] = ra_lo;
+            vb_ct[4 + j] = rb_lo;
+            vb_ct[8 + j] = ra_hi;
+            vb_ct[12 + j] = rb_hi;
+            if (PV_K == 32) {
+              vb_ct[16 + j] = ra_lo;
+              vb_ct[20 + j] = rb_lo;
+              vb_ct[24 + j] = ra_hi;
+              vb_ct[28 + j] = rb_hi;
+            }
+          }
+          UNROLL for (short tt = 0; tt < PV_TERMS; tt += PV_K / 16) {
+            UNROLL for (short i = 0; i < 8; ++i) {
+              pa_ct[i] = pc[tt][i];
+              if (PV_K == 32) {
+                pa_ct[8 + i] = pc[tt + 1][i];
+              }
+            }
+            if (id == 0) {
+              pv_op.run(pa_ct, vb_ct, of0);
+            } else if (id == 2) {
+              pv_op.run(pa_ct, vb_ct, of1);
+            } else if (id == 4) {
+              pv_op.run(pa_ct, vb_ct, of2);
+            } else {
+              pv_op.run(pa_ct, vb_ct, of3);
+            }
+          }
+        }
+      }
+    }
+
+    UNROLL for (short i = 0; i < 2; ++i) {
+      if (i == 1 && !r1_ok) {
+        continue;
+      }
+      const float rr = 1.0f / sum_s[i];
+      device bfloat* o = (device bfloat*)out + (size_t(tq) * (2 * GQA) + (i == 0 ? h0 : h1)) * D + dh * 128 + fcol;
+      UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
+        vec<bfloat, 8> w;
+        UNROLL for (short j = 0; j < 4; ++j) {
+          float e0, e1;
+          if (jj == 0) {
+            e0 = of0[4 * i + j];
+            e1 = of0[8 + 4 * i + j];
+          } else if (jj == 1) {
+            e0 = of1[4 * i + j];
+            e1 = of1[8 + 4 * i + j];
+          } else if (jj == 2) {
+            e0 = of2[4 * i + j];
+            e1 = of2[8 + 4 * i + j];
+          } else {
+            e0 = of3[4 * i + j];
+            e1 = of3[8 + 4 * i + j];
+          }
+          w[j] = bfloat(e0 * rr);
+          w[4 + j] = bfloat(e1 * rr);
+        }
+        *(device vec<bfloat, 8>*)(o + 32 * jj) = w;
+      }
+    }
+"""
+
+
+@functools.cache
+def _attn_q8_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen4_qsa_nax_query_attention_q8",
+        input_names=[
+            "q",
+            "k_w",
+            "k_s",
+            "k_b",
+            "v_w",
+            "v_s",
+            "v_b",
+            "sel",
+            "params",
+            "scale",
+        ],
+        output_names=["out"],
+        source=_ATTN_Q8_SOURCE,
+        header=_ATTN_HEADER,
+        ensure_row_contiguous=False,
+    )
+
+
+def sparse_gqa_attention_q8(
+    queries: mx.array,
+    keys: tuple[mx.array, mx.array, mx.array],
+    values: tuple[mx.array, mx.array, mx.array],
+    selected_blocks: mx.array,
+    *,
+    q_offset: int,
+    scale: float | None = None,
+) -> mx.array:
+    """QSA main attention with on-chip affine 8-bit (group_size=64) K/V dequantization.
+
+    ``queries`` [1, H, Lq, 256] (bf16), ``keys``/``values`` are 3-tuples
+    ``(w [1, 2, kL, 64] uint32, s [1, 2, kL, 4] bf16, b [1, 2, kL, 4] bf16)``,
+    chronological ``selected_blocks`` [1, Lq, 512]. Returns [1, Lq, H, 256].
+    """
+
+    k_w, k_s, k_b = keys
+    v_w, v_s, v_b = values
+    lq = queries.shape[2]
+    kvh = k_w.shape[1]
+    kl = k_w.shape[2]
+    if kvh != 2 or k_w.shape[-1] != 64 or k_s.shape[-1] != 4 or k_b.shape[-1] != 4:
+        raise ValueError("sparse_gqa_attention_q8 requires KVH=2, HEAD_DIM=256, group_size=64, bits=8")
+    if (
+        v_w.shape != k_w.shape
+        or v_s.shape != k_s.shape
+        or v_b.shape != k_b.shape
+        or k_s.shape[:3] != k_w.shape[:3]
+        or k_b.shape[:3] != k_w.shape[:3]
+    ):
+        raise ValueError("sparse_gqa_attention_q8 K/V packed shapes mismatch")
+    if (
+        queries.dtype != mx.bfloat16
+        or k_w.dtype != mx.uint32
+        or v_w.dtype != mx.uint32
+        or k_s.dtype != mx.bfloat16
+        or k_b.dtype != mx.bfloat16
+        or v_s.dtype != mx.bfloat16
+        or v_b.dtype != mx.bfloat16
+    ):
+        raise ValueError("sparse_gqa_attention_q8 requires bf16 queries/scales/biases and uint32 packed weights")
+    gqa = queries.shape[1] // kvh
+    if scale is None:
+        scale = HEAD_DIM**-0.5
+    sel = selected_blocks.reshape(lq, TOPK)
+    if sel.dtype != mx.int32:
+        sel = sel.astype(mx.int32)
+    sel = mx.contiguous(sel)
+    pt, terms = _PV_MODES[PV_MODE]
+    params = mx.array([q_offset, kl], dtype=mx.int32)
+    (out,) = _attn_q8_kernel()(
+        inputs=[
+            queries,
+            k_w,
+            k_s,
+            k_b,
+            v_w,
+            v_s,
+            v_b,
+            sel,
+            params,
+            mx.array([scale], dtype=mx.float32),
+        ],
+        template=[
+            ("GQA", gqa),
+            ("TOPK", TOPK),
+            ("PT", pt),
+            ("PV_TERMS", terms),
+        ],
+        grid=(lq * 64, kvh, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(1, lq, queries.shape[1], HEAD_DIM)],
+        output_dtypes=[queries.dtype],
+    )
+    return out
+
+
 def sparse_gqa_attention(
     queries: mx.array,
     keys: mx.array,
@@ -418,49 +916,6 @@ def sparse_gqa_attention(
         output_dtypes=[queries.dtype],
     )
     return out
-
-
-_NVFP4_PLAIN_HEADER = r"""
-using namespace metal;
-#define UNROLL _Pragma("clang loop unroll(full)")
-
-inline half qsa_e2m1_to_half(uint nib) {
-    half v = as_type<half>(ushort((nib & 7u) << 9)) * 16384.0h;
-    return (nib & 8u) ? -v : v;
-}
-
-inline half qsa_e4m3_pos_to_half(uchar bits) {
-    if ((bits & 0x7Fu) == 0x7Fu) {
-        return half(NAN);
-    }
-    return as_type<half>(ushort((bits & 127u) << 7)) * 256.0h;
-}
-
-inline float qsa_e4m3_scale_14(uchar bits) {
-    return float(as_type<half>(ushort((bits & 127u) << 7))) * 4194304.0f;
-}
-
-inline float qsa_nvfp4_mag_raw(uint nib) {
-    const float mag = float(as_type<half>(ushort((nib & 7u) << 9)));
-    return (nib & 8u) ? -mag : mag;
-}
-
-inline uchar qsa_f32_to_e4m3_pos(float x) {
-    if (x < 0.015625f) {
-        uint m = uint(rint(x * 512.0f));
-        m = clamp(m, 1u, 8u);
-        return uchar(m == 8u ? 0x08u : m);
-    }
-    uint u = as_type<uint>(x);
-    int e_fp8 = int((u >> 23) & 0xFFu) - 120;
-    uint mant = u & 0x7FFFFFu;
-    uint lsb = (mant >> 20) & 1u;
-    uint sticky = mant & 0x7FFFFu;
-    uint inc = ((mant & 0x80000u) != 0u && (sticky != 0u || lsb != 0u)) ? 1u : 0u;
-    uint code = ((uint(e_fp8) << 3) | (mant >> 20)) + inc;
-    return uchar(min(code, 0x7Eu));
-}
-"""
 
 
 _QUANTIZE_NVFP4_QAT_SOURCE = r"""
@@ -564,146 +1019,6 @@ def quantize_nvfp4_qat(x: mx.array) -> tuple[mx.array, mx.array]:
         output_dtypes=[mx.uint32, mx.uint8],
     )
     return out_w.reshape(out_w_shape), out_s.reshape(out_s_shape)
-
-
-_QUANTIZE_KV_NVFP4_FUSED_SOURCE = r"""
-    const uint gid = thread_position_in_grid.x;
-    const uint is_v = thread_position_in_grid.y;
-    const uint B = uint(k_shape[0]);
-    const uint H = uint(k_shape[1]);
-    const uint S = uint(k_shape[2]);
-    const uint D = uint(k_shape[3]);
-    const uint G = D >> 4;
-    const uint total = B * H * S * G;
-    if (gid >= total) {
-        return;
-    }
-    const uint g_idx = gid % G;
-    uint tmp = gid / G;
-    const uint s_idx = tmp % S;
-    tmp /= S;
-    const uint h_idx = tmp % H;
-    const uint b_idx = tmp / H;
-
-    const device T* src;
-    device uint32_t* dst_w;
-    device uchar* dst_s;
-    if (is_v == 0u) {
-        const size_t in_off =
-            size_t(b_idx) * size_t(k_strides[0])
-            + size_t(h_idx) * size_t(k_strides[1])
-            + size_t(s_idx) * size_t(k_strides[2])
-            + size_t(g_idx) * 16;
-        src = k + in_off;
-        dst_w = kw + size_t(gid) * 2;
-        dst_s = ks + size_t(gid);
-    } else {
-        const size_t in_off =
-            size_t(b_idx) * size_t(v_strides[0])
-            + size_t(h_idx) * size_t(v_strides[1])
-            + size_t(s_idx) * size_t(v_strides[2])
-            + size_t(g_idx) * 16;
-        src = v + in_off;
-        dst_w = vw + size_t(gid) * 2;
-        dst_s = vs + size_t(gid);
-    }
-
-    float vals[16];
-    float amax = 0.0f;
-    bool bad = false;
-    UNROLL for (int i = 0; i < 16; ++i) {
-        const float val = float(src[i]);
-        vals[i] = val;
-        if (isnan(val) || isinf(val)) {
-            bad = true;
-        } else {
-            amax = max(amax, fabs(val));
-        }
-    }
-    const uchar sb = bad
-        ? uchar(0x7Fu)
-        : qsa_f32_to_e4m3_pos(clamp(amax * (1.0f / 6.0f), 0.001953125f, 448.0f));
-    const float sc = float(qsa_e4m3_pos_to_half(sb));
-    uint32_t w0 = 0u;
-    uint32_t w1 = 0u;
-    UNROLL for (int i = 0; i < 16; ++i) {
-        const float a = fabs(vals[i]);
-        const uint code =
-            uint(a > 0.25f * sc)
-            + uint(a >= 0.75f * sc)
-            + uint(a > 1.25f * sc)
-            + uint(a >= 1.75f * sc)
-            + uint(a > 2.5f * sc)
-            + uint(a >= 3.5f * sc)
-            + uint(a > 5.0f * sc);
-        const uint sign = (as_type<uint>(vals[i]) >> 31) & 1u;
-        const uint nib = code | (sign << 3);
-        if (i < 8) {
-            w0 |= nib << (4 * i);
-        } else {
-            w1 |= nib << (4 * (i - 8));
-        }
-    }
-    dst_w[0] = w0;
-    dst_w[1] = w1;
-    dst_s[0] = sb;
-"""
-
-
-@functools.cache
-def _quantize_kv_nvfp4_fused_kernel():
-    return mx.fast.metal_kernel(
-        name="omlx_qwen4_qsa_quantize_kv_nvfp4_fused",
-        input_names=["k", "v"],
-        output_names=["kw", "ks", "vw", "vs"],
-        header=_NVFP4_PLAIN_HEADER,
-        source=_QUANTIZE_KV_NVFP4_FUSED_SOURCE,
-        ensure_row_contiguous=False,
-    )
-
-
-def quantize_kv_nvfp4_fused(
-    k: mx.array, v: mx.array
-) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-    """Quantize K and V [B, H, S, D] in one launch without transposing views.
-
-    Reads arbitrary outer strides (e.g., ``transpose(0, 2, 1, 3)`` outputs of
-    ``v_proj``) directly as long as the last dim is contiguous and divisible
-    by 16. Outputs are bit-exact with calling ``quantize_nvfp4_qat`` on K and V.
-    """
-    if (
-        k.ndim != 4
-        or v.shape != k.shape
-        or k.dtype != v.dtype
-        or int(k.shape[-1]) % 16 != 0
-        or not mx.metal.is_available()
-        or k.dtype not in (mx.bfloat16, mx.float16, mx.float32)
-    ):
-        kw, ks = quantize_nvfp4_qat(k)
-        vw, vs = quantize_nvfp4_qat(v)
-        return kw, ks, vw, vs
-    B, H, S, D = (int(x) for x in k.shape)
-    out_w_shape = (B, H, S, D // 8)
-    out_s_shape = (B, H, S, D // 16)
-    num_groups = B * H * S * (D // 16)
-    if num_groups == 0:
-        return (
-            mx.zeros(out_w_shape, dtype=mx.uint32),
-            mx.zeros(out_s_shape, dtype=mx.uint8),
-            mx.zeros(out_w_shape, dtype=mx.uint32),
-            mx.zeros(out_s_shape, dtype=mx.uint8),
-        )
-    tg = min(256, num_groups)
-    grid_x = ((num_groups + tg - 1) // tg) * tg
-    kw, ks, vw, vs = _quantize_kv_nvfp4_fused_kernel()(
-        inputs=[k, v],
-        template=[("T", k.dtype)],
-        grid=(grid_x, 2, 1),
-        threadgroup=(tg, 1, 1),
-        output_shapes=[out_w_shape, out_s_shape, out_w_shape, out_s_shape],
-        output_dtypes=[mx.uint32, mx.uint8, mx.uint32, mx.uint8],
-    )
-    return kw, ks, vw, vs
 
 
 _ATTN_NVFP4_SOURCE = r"""
@@ -1003,21 +1318,6 @@ _ATTN_NVFP4_SOURCE = r"""
 """
 
 
-_ATTN_NVFP4_HEADER = _ATTN_HEADER + r"""
-inline float qsa_e4m3_scale_14(uchar bits) {
-    if ((bits & 0x7Fu) == 0x7Fu) {
-        return NAN;
-    }
-    return float(as_type<half>(ushort((bits & 127u) << 7))) * 4194304.0f;
-}
-
-inline bfloat qsa_nvfp4_unpack_bf16(uint nib, float s_14) {
-    const float mag = float(as_type<half>(ushort((nib & 7u) << 9)));
-    return bfloat(((nib & 8u) ? -s_14 : s_14) * mag);
-}
-"""
-
-
 @functools.cache
 def _attn_nvfp4_kernel():
     return mx.fast.metal_kernel(
@@ -1034,7 +1334,7 @@ def _attn_nvfp4_kernel():
         ],
         output_names=["out"],
         source=_ATTN_NVFP4_SOURCE,
-        header=_ATTN_NVFP4_HEADER,
+        header=_ATTN_HEADER,
         ensure_row_contiguous=False,
     )
 

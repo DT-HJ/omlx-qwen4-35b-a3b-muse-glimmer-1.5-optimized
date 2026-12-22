@@ -186,6 +186,39 @@ def sparse_gqa_attention(
     )
 
 
+def sparse_gqa_attention_nvfp4(
+    queries: mx.array,
+    k_weights: mx.array,
+    k_scales: mx.array,
+    v_weights: mx.array,
+    v_scales: mx.array,
+    selected_blocks: mx.array,
+    scale: float,
+    q_offset: int,
+    *,
+    key_tile: int = 64,
+    dimension_tile: int = 64,
+    stream=None,
+) -> mx.array:
+    """Non-NAX Steel MMA Qwen4 main GQA with on-chip NVFP4 (gs=16) K/V dequant."""
+
+    if _ext is None or not hasattr(_ext, "sparse_gqa_attention_nvfp4"):
+        raise RuntimeError("sparse_gqa_attention_nvfp4 native kernel is unavailable")
+    return _ext.sparse_gqa_attention_nvfp4(
+        queries,
+        k_weights,
+        k_scales,
+        v_weights,
+        v_scales,
+        selected_blocks,
+        scale,
+        q_offset,
+        key_tile,
+        dimension_tile,
+        **_native_stream_kwargs(stream),
+    )
+
+
 def roll_rows(
     x: mx.array,
     shifts: mx.array,

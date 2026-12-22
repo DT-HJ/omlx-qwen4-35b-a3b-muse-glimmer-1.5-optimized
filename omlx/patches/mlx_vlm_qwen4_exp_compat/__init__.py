@@ -177,17 +177,39 @@ def configure_qwen4_exp_runtime(
     mode: str | None = None,
     *,
     mtp_enabled: bool = False,
+    kv_scheme: str | None = None,
+    qsa_indexer_kv_dtype: str = "auto",
+    model_type: str | None = None,
 ) -> str:
-    """Select PLE storage and optional Lightning MTP before construction."""
+    """Select PLE storage, QSA indexer dtype, and optional Lightning MTP."""
     apply_mlx_vlm_qwen4_exp_compat_patch()
     from mlx_vlm.models.qwen4_exp.language import (
         configure_mtp_runtime,
         configure_ple_runtime,
+        configure_qsa_kv_runtime,
     )
 
     resolved = configure_ple_runtime(model_path, mode=mode)
+    resolved_idx_dtype = configure_qsa_kv_runtime(
+        kv_scheme=kv_scheme,
+        indexer_kv_dtype=qsa_indexer_kv_dtype,
+    )
     mtp_runtime = configure_mtp_runtime(model_path, enabled=mtp_enabled)
     logger.info("Qwen4-Exp PLE mode for %s: %s", model_path, resolved)
+    if kv_scheme == "nvfp4" and str(model_type or "").strip().lower() == "qwen4_exp":
+        logger.warning(
+            "Qwen3.8-Flash-Next (model_type=qwen4_exp) at %s is configured with "
+            "turboquant_kv_scheme='nvfp4'; vLLM's Flash-Next recipe specifies FP8 KV "
+            "cache without NVFP4 KV QAT, so 4-bit KV quantization may degrade "
+            "generation quality on this checkpoint.",
+            model_path,
+        )
+    if resolved_idx_dtype == "fp8":
+        logger.info(
+            "Qwen4-Exp QSA compact FP8 indexer enabled for %s (kv_scheme=%s)",
+            model_path,
+            kv_scheme or "bf16",
+        )
     if mtp_enabled and not mtp_runtime.enabled:
         logger.warning(
             "Qwen4-Exp Lightning MTP was requested for %s, but no embedded "

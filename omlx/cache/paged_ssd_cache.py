@@ -241,7 +241,14 @@ _PACKED_CACHE_TYPES = (
     "BatchTurboQuantKVCache",
     *_AFFINE_CACHE_TYPES,
 )
-_QSA_QUANTIZED_CACHE_TYPES = ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
+_QSA_QUANTIZED_CACHE_TYPES = (
+    "QSAQuantizedKVCache",
+    "BatchQSAQuantizedKVCache",
+    "QSANVFP4KVCache",
+    "BatchQSANVFP4KVCache",
+    "QSAInt8FP8KVCache",
+    "BatchQSAInt8FP8KVCache",
+)
 
 
 def _validate_affine_meta(meta: Any, scheme: str | None = None) -> tuple[str, ...]:
@@ -293,6 +300,9 @@ def _canonicalize_layer_cache_types(
         "BatchAffine8KVCache": "Affine8KVCache",
         "BatchQ4Gs32Zpf16KVCache": "Q4Gs32Zpf16KVCache",
         "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
+        "BatchQSANVFP4KVCache": "QSANVFP4KVCache",
+        "BatchQSAInt8FP8KVCache": "QSAInt8FP8KVCache",
+        "BatchQSAFP8IndexKVCache": "QSAFP8IndexKVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)
@@ -311,6 +321,7 @@ def _cache_compat_signature(
     payload_layout: str | None = None,
     gdn_sidecar_state_dtype: str | None = None,
     numerics: str | None = None,
+    qsa_kv_mode: str | None = None,
 ) -> str:
     """Return a stable compatibility signature for a persisted cache block."""
     payload = {
@@ -342,6 +353,8 @@ def _cache_compat_signature(
     # signatures stay byte-identical to the previous format.
     if numerics is not None:
         payload["numerics"] = numerics
+    if qsa_kv_mode == "nvfp4":
+        payload["qsa_kv_mode"] = qsa_kv_mode
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -461,6 +474,40 @@ def numerics_revision_for_model(model: Any) -> str | None:
     ):
         revisions.add("a8-prefill-1")
     return ",".join(sorted(revisions)) or None
+
+
+def _block_qsa_kv_mode(
+    layer_cache_types: list[str] | None,
+    layer_meta_states: list[tuple] | None,
+) -> str | None:
+    """Return 'nvfp4' when a block stores QSAQuantizedKVCache in NVFP4 mode."""
+    if not layer_cache_types or not layer_meta_states:
+        return None
+    for i, cache_type in enumerate(layer_cache_types):
+        if cache_type in ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache") and i < len(
+            layer_meta_states
+        ):
+            meta_state = layer_meta_states[i]
+            if (
+                isinstance(meta_state, (list, tuple))
+                and len(meta_state) > 3
+                and str(meta_state[3]) == "nvfp4"
+            ):
+                return "nvfp4"
+    return None
+
+
+def _signature_qsa_kv_mode(cache_signature: str) -> str | None:
+    """Extract optional ``qsa_kv_mode`` from a stored signature, or None."""
+    if not cache_signature:
+        return None
+    try:
+        payload = json.loads(cache_signature)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload.get("qsa_kv_mode")
 
 
 def _signature_numerics(cache_signature: str) -> str | None:
@@ -2004,6 +2051,7 @@ class PagedSSDCacheManager(CacheManager):
         # None accepts only blocks without a revision.
         self._expected_numerics: str | None = None
         self._expected_numerics_known = False
+        self._expected_qsa_kv_mode: str | None = None
         # Set once we have swept stale-signature blocks for the current
         # ``_expected_layer_cache_types`` / ``_expected_turboquant_kv_bits``.
         # Re-assigning the signature (e.g., via
@@ -3062,7 +3110,17 @@ class PagedSSDCacheManager(CacheManager):
         if not self._signature_numerics_match(metadata.cache_signature):
             return False
 
+        if not self._signature_qsa_kv_mode_match(metadata.cache_signature):
+            return False
+
         return True
+
+    def _signature_qsa_kv_mode_match(self, cache_signature: str) -> bool:
+        expected = getattr(self, "_expected_qsa_kv_mode", None)
+        if expected is None:
+            return True
+        actual = _signature_qsa_kv_mode(cache_signature)
+        return (actual == "nvfp4") == (expected == "nvfp4")
 
     def _signature_numerics_match(self, cache_signature: str) -> bool:
         """True when a block was computed with the live model's numerics."""
@@ -3144,6 +3202,11 @@ class PagedSSDCacheManager(CacheManager):
                 f"numerics: expected {self._expected_numerics}, "
                 f"got {_signature_numerics(cache_signature)}"
             )
+        if not self._signature_qsa_kv_mode_match(cache_signature):
+            return (
+                f"qsa_kv_mode: expected {getattr(self, '_expected_qsa_kv_mode', None)}, "
+                f"got {_signature_qsa_kv_mode(cache_signature)}"
+            )
 
         expected_subtypes = self._expected_cachelist_subtypes
         if expected_subtypes is None:
@@ -3211,6 +3274,7 @@ class PagedSSDCacheManager(CacheManager):
             cachelist_subtypes=cachelist_subtypes,
             payload_layout=self._payload_layout,
             numerics=self._expected_numerics,
+            qsa_kv_mode=getattr(self, "_expected_qsa_kv_mode", None),
         )
 
     def gdn_cache_signature_for(
@@ -3917,6 +3981,7 @@ class PagedSSDCacheManager(CacheManager):
                 ),
                 payload_layout=self._payload_layout,
                 numerics=self._expected_numerics,
+                qsa_kv_mode=_block_qsa_kv_mode(layer_cache_types, layer_meta_states),
             )
 
             # Prepare metadata
@@ -5003,6 +5068,7 @@ class PagedSSDCacheManager(CacheManager):
         turboquant_kv_bits: float | None = None,
         cachelist_subtypes: dict[str, list[str]] | None = None,
         numerics: str | None = None,
+        qsa_kv_mode: str | None = None,
     ) -> bool:
         """Set the live layer-cache signature, replacing stale expectations.
 
@@ -5037,9 +5103,11 @@ class PagedSSDCacheManager(CacheManager):
             subtypes_changed = (
                 cachelist_subtypes != self._expected_cachelist_subtypes
             )
+            norm_qsa_mode = qsa_kv_mode if qsa_kv_mode in ("nvfp4", "affine") else None
             numerics_changed = (
                 not self._expected_numerics_known
                 or numerics != self._expected_numerics
+                or norm_qsa_mode != getattr(self, "_expected_qsa_kv_mode", None)
             )
             if (
                 old_canonical == new_canonical
@@ -5056,6 +5124,7 @@ class PagedSSDCacheManager(CacheManager):
             self._expected_cachelist_subtypes = cachelist_subtypes
             self._expected_numerics = numerics
             self._expected_numerics_known = True
+            self._expected_qsa_kv_mode = norm_qsa_mode
             self._signature_sweep_completed = False
 
         logger.info(
@@ -5131,6 +5200,9 @@ class PagedSSDCacheManager(CacheManager):
                     stale.append(h)
                     continue
                 if not self._signature_numerics_match(meta.cache_signature):
+                    stale.append(h)
+                    continue
+                if not self._signature_qsa_kv_mode_match(meta.cache_signature):
                     stale.append(h)
                     continue
                 if self._expected_cachelist_subtypes is not None and (

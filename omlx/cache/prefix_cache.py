@@ -2717,9 +2717,23 @@ class BlockAwarePrefixCache(CacheManager):
                                 and info.sequence_axis < len(elem.shape)
                             ):
                                 slices = [slice(None)] * len(elem.shape)
-                                slices[info.sequence_axis] = slice(
-                                    start_idx, actual_end
-                                )
+                                stride = getattr(info, "sequence_stride", 1)
+                                if stride > 1:
+                                    if (
+                                        start_idx % stride != 0
+                                        or actual_end % stride != 0
+                                    ):
+                                        raise ValueError(
+                                            f"{cache_type_name} tensor {info.name!r} requires "
+                                            f"stride-{stride} aligned slice, got [{start_idx}, {actual_end})"
+                                        )
+                                    slices[info.sequence_axis] = slice(
+                                        start_idx // stride, actual_end // stride
+                                    )
+                                else:
+                                    slices[info.sequence_axis] = slice(
+                                        start_idx, actual_end
+                                    )
                                 sliced_elements.append(
                                     self._clone_tensor(elem[tuple(slices)])
                                 )
@@ -5257,7 +5271,7 @@ class BlockAwarePrefixCache(CacheManager):
             candidates.append(first_block_meta_states[layer_idx])
         for ms in candidates:
             if isinstance(ms, (list, tuple)) and len(ms) >= 3:
-                if len(ms) > 3 and ms[3] in ("affine4", "affine8", "q4_gs32_zpf16"):
+                if len(ms) > 3 and ms[3] in ("affine4", "affine8", "nvfp4", "q4_gs32_zpf16"):
                     return None
                 try:
                     return float(ms[1]), int(ms[2])

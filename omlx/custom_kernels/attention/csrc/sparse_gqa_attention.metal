@@ -26,3 +26,22 @@
 
 instantiate_qwen4_sparse_gqa_tiles(8);
 instantiate_qwen4_sparse_gqa_tiles(12);
+
+#define instantiate_qwen4_sparse_gqa_nvfp4(tname, dtype, bk, dc, gqa)          \
+  instantiate_kernel("qwen4_qsa_sparse_gqa_nvfp4_" #tname "_bk" #bk "_dc" #dc  \
+                     "_gqa" #gqa "_hp16_d256_wm2",                             \
+                     qwen4_qsa_sparse_gqa_attention_nvfp4, dtype, bk, dc, gqa, \
+                     16, 256, 2, uint, float)
+
+#define instantiate_qwen4_sparse_gqa_nvfp4_tiles(gqa)                          \
+  instantiate_qwen4_sparse_gqa_nvfp4(float16, half, 128, 32, gqa);             \
+  instantiate_qwen4_sparse_gqa_nvfp4(float16, half, 256, 32, gqa);             \
+  instantiate_qwen4_sparse_gqa_nvfp4(float16, half, 64, 64, gqa);              \
+  instantiate_qwen4_sparse_gqa_nvfp4(float16, half, 128, 64, gqa);             \
+  instantiate_qwen4_sparse_gqa_nvfp4(bfloat16, bfloat16_t, 128, 32, gqa);      \
+  instantiate_qwen4_sparse_gqa_nvfp4(bfloat16, bfloat16_t, 256, 32, gqa);      \
+  instantiate_qwen4_sparse_gqa_nvfp4(bfloat16, bfloat16_t, 64, 64, gqa);       \
+  instantiate_qwen4_sparse_gqa_nvfp4(bfloat16, bfloat16_t, 128, 64, gqa)
+
+instantiate_qwen4_sparse_gqa_nvfp4_tiles(8);
+instantiate_qwen4_sparse_gqa_nvfp4_tiles(12);

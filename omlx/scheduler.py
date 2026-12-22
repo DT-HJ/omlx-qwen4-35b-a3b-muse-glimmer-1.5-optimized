@@ -17,6 +17,7 @@ import gc
 import importlib
 import inspect
 import logging
+import math
 import threading
 import time
 from array import array
@@ -74,7 +75,11 @@ from .exceptions import (
 )
 from .lora_adapters import AdapterError, set_adapter
 from .memory_monitor import _ane_prefill_transient_bytes, _prefill_scratch_requirements
-from .model_settings import is_qwen4_exp_model_type
+from .model_settings import (
+    QSA_UNIFORM_SCHEMES,
+    is_qwen4_exp_model_type,
+    qsa_quant_params,
+)
 from .patches.inkling2 import INKLING2_MODEL_TYPES
 from .patches.inkling2.kernels import (
     prefill_mask_elements as inkling2_prefill_mask_elements,
@@ -1477,6 +1482,9 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         # index state must not be copied into every boundary snapshot.
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
     }
 )
 
@@ -1494,12 +1502,20 @@ _TURBOQUANT_KV_CACHE_TYPES = frozenset(
     }
 )
 
+_QSA_UNIFORM_SCHEMES = QSA_UNIFORM_SCHEMES
+
 _QSA_KV_CACHE_TYPES = frozenset(
     {
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
         "BatchQSAKVCache",
         "BatchQSAQuantizedKVCache",
+        "BatchQSANVFP4KVCache",
+        "BatchQSAInt8FP8KVCache",
+        "BatchQSAFP8IndexKVCache",
     }
 )
 
@@ -2354,7 +2370,9 @@ def paged_cache_block_size(
     return target if target <= hi else max(hi // window * window, window)
 
 
-def system_prefix_end(request: Request, block_size: int) -> int:
+def system_prefix_end(
+    request: Request, block_size: int, *, tail_stride: int = 1
+) -> int:
     """Return where the request's shared system prefix ends, or 0.
 
     The end counts only off the block grid and before the generation prompt.
@@ -2370,11 +2388,15 @@ def system_prefix_end(request: Request, block_size: int) -> int:
         n = Scheduler._common_prefix_len(prefix_ids, token_ids)
         if len(prefix_ids) - n > 4:
             return 0
+    if tail_stride > 1:
+        n = (n // tail_stride) * tail_stride
     limit = getattr(request, "generation_prompt_start", 0) or len(token_ids) - 1
     return n if 0 < n < limit and n % block_size else 0
 
 
-def junction_end(request: Request, branch: int, block_size: int) -> int:
+def junction_end(
+    request: Request, branch: int, block_size: int, *, tail_stride: int = 1
+) -> int:
     """Return where the request leaves a stored prompt it shares ``branch``
     tokens with, or 0.
 
@@ -2387,6 +2409,8 @@ def junction_end(request: Request, branch: int, block_size: int) -> int:
         getattr(request, "generation_prompt_start", 0)
         or len(request.prompt_token_ids or []) - 1
     )
+    if tail_stride > 1:
+        branch = (branch // tail_stride) * tail_stride
     if (
         branch - (request.cached_tokens or 0) < Scheduler._JUNCTION_MIN_TOKENS
         or branch % block_size == 0
@@ -3703,6 +3727,9 @@ class Scheduler:
             return
         if caches is None:
             return
+        self._cached_prefill_tail_stride = math.lcm(
+            *(self._cache_tree_sequence_stride(c) for c in caches)
+        )
         wide = self._detect_pooling_cache() or self._is_mimo_hybrid()
         block_size = paged_cache_block_size(
             caches,
@@ -4394,12 +4421,19 @@ class Scheduler:
             return False
 
         scheme = getattr(self, "_turboquant_kv_scheme", "turboquant")
-        uniform_qsa = scheme in ("affine4", "affine8", "nvfp4")
+        uniform_qsa = scheme in _QSA_UNIFORM_SCHEMES
 
         def _ok(c: Any) -> bool:
             class_name = type(c).__name__
             if uniform_qsa and class_name in _QSA_KV_CACHE_TYPES:
                 return True
+            if scheme == "nvfp4" and (
+                isinstance(c, (KVCache, _vlm_cache.KVCache))
+                or class_name
+                in ("RotatingKVCache", "BatchRotatingKVCache", "BufferedRotatingKVCache")
+            ):
+                # NVFP4 KV exists only for Qwen4 QSA layers.
+                return False
             # Unlimited-OCR's DASH caches keep router state beside K/V and its
             # R-SWA cache overwrites a decode ring. A packed cache drops both.
             if getattr(c, "preserve_auxiliary_kv_state", False) or (
@@ -4478,19 +4512,16 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        from .model_settings import qsa_quant_params
-
-        qsa_group_size, qsa_bits, qsa_mode = qsa_quant_params(scheme, bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
-                "affine4",
-                "affine8",
-                "nvfp4",
+            if (
+                type(cache_obj).__name__ in ("QSAKVCache", "QSAFP8IndexKVCache")
+                and scheme in _QSA_UNIFORM_SCHEMES
             ):
                 if i == last_kv_idx:
                     continue
+                qsa_group, qsa_bits_eff, qsa_mode = qsa_quant_params(scheme, bits)
                 prompt_cache[i] = cache_obj.to_quantized(
-                    group_size=qsa_group_size, bits=qsa_bits, mode=qsa_mode
+                    group_size=qsa_group, bits=qsa_bits_eff, mode=qsa_mode
                 )
                 converted += 1
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
@@ -4536,19 +4567,16 @@ class Scheduler:
 
         converted = 0
         bits = float(self._turboquant_kv_bits)
-        from .model_settings import qsa_quant_params
-
-        qsa_group_size, qsa_bits, qsa_mode = qsa_quant_params(scheme, bits)
         for i, cache_obj in enumerate(prompt_cache):
-            if type(cache_obj).__name__ == "QSAKVCache" and scheme in (
-                "affine4",
-                "affine8",
-                "nvfp4",
+            if (
+                type(cache_obj).__name__ in ("QSAKVCache", "QSAFP8IndexKVCache")
+                and scheme in _QSA_UNIFORM_SCHEMES
             ):
                 if i == last_kv_idx:
                     continue
+                qsa_group, qsa_bits_eff, qsa_mode = qsa_quant_params(scheme, bits)
                 prompt_cache[i] = cache_obj.to_quantized(
-                    group_size=qsa_group_size, bits=qsa_bits, mode=qsa_mode
+                    group_size=qsa_group, bits=qsa_bits_eff, mode=qsa_mode
                 )
                 converted += 1
             elif isinstance(cache_obj, (KVCache, _vlm_cache.KVCache)):
@@ -4690,9 +4718,27 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
+            def _gathered_qsa_cache_ok(cache: Any) -> bool:
+                name = type(cache).__name__
+                if name in {"QSAKVCache", "QSAFP8IndexKVCache"}:
+                    return True
+                if name == "QSANVFP4KVCache":
+                    return (
+                        getattr(cache, "mode", None) == "nvfp4"
+                        and getattr(cache, "group_size", None) == 16
+                        and getattr(cache, "bits", None) == 4
+                    )
+                if name in {"QSAQuantizedKVCache", "QSAInt8FP8KVCache"}:
+                    mode = getattr(cache, "mode", "affine")
+                    gs = getattr(cache, "group_size", None)
+                    bits = getattr(cache, "bits", None)
+                    return (mode == "affine" and gs == 64 and bits in (4, 8)) or (
+                        mode == "nvfp4" and gs == 16 and bits == 4
+                    )
+                return False
+
             if not qsa_caches or any(
-                type(cache).__name__ not in ("QSAKVCache", "QSAQuantizedKVCache")
-                for cache in qsa_caches
+                not _gathered_qsa_cache_ok(cache) for cache in qsa_caches
             ):
                 return False
         monitor = getattr(self, "memory_monitor", None)
@@ -8980,9 +9026,81 @@ class Scheduler:
         if 0 < n < len(token_ids) and list(token_ids[-n:]) == list(suffix_ids):
             request.generation_prompt_start = len(token_ids) - n
 
+    @staticmethod
+    def _cache_tree_sequence_stride(cache_obj: Any) -> int:
+        """Return required tail alignment stride across a cache tree."""
+        if cache_obj is None:
+            return 1
+        sub_caches = getattr(cache_obj, "caches", None)
+        if isinstance(sub_caches, (list, tuple)) and sub_caches:
+            return math.lcm(
+                *(Scheduler._cache_tree_sequence_stride(sub) for sub in sub_caches)
+            )
+        stride = 4 if getattr(cache_obj, "is_compact_fp8_indexer", False) else 1
+        if HAS_CACHE_TYPE_HANDLERS and CacheTypeRegistry is not None:
+            handler = CacheTypeRegistry.get_handler_by_class_name(
+                type(cache_obj).__name__
+            )
+            for info in handler.get_state_axis_info():
+                axis_stride = max(1, int(getattr(info, "sequence_stride", 1)))
+                stride = math.lcm(stride, axis_stride)
+        return stride
+
+    @staticmethod
+    def _resolve_tail_stride(
+        scheduler_like: Any, prompt_cache: list[Any] | None = None
+    ) -> int:
+        fn = getattr(scheduler_like, "_prefill_tail_stride", None)
+        if callable(fn):
+            return fn(prompt_cache)
+        return Scheduler._prefill_tail_stride(scheduler_like, prompt_cache)
+
+    def _prefill_tail_stride(self, prompt_cache: list[Any] | None = None) -> int:
+        """Return minimum token alignment required to persist a tail snapshot."""
+        if prompt_cache:
+            return math.lcm(
+                *(Scheduler._cache_tree_sequence_stride(c) for c in prompt_cache)
+            )
+        expected = getattr(
+            getattr(self, "paged_ssd_cache_manager", None),
+            "_expected_layer_cache_types",
+            None,
+        )
+        if expected and HAS_CACHE_TYPE_HANDLERS and CacheTypeRegistry is not None:
+            stride = 1
+            for class_name in set(expected):
+                handler = CacheTypeRegistry.get_handler_by_class_name(class_name)
+                for info in handler.get_state_axis_info():
+                    axis_stride = max(1, int(getattr(info, "sequence_stride", 1)))
+                    stride = math.lcm(stride, axis_stride)
+            return stride
+        cached_stride = getattr(self, "_cached_prefill_tail_stride", None)
+        if cached_stride is not None:
+            return cached_stride
+        model = getattr(self, "model", None)
+        if callable(getattr(model, "make_cache", None)):
+            try:
+                caches = make_prompt_cache(model)
+                stride = (
+                    math.lcm(
+                        *(Scheduler._cache_tree_sequence_stride(c) for c in caches)
+                    )
+                    if caches
+                    else 1
+                )
+            except Exception:
+                stride = 1
+            self._cached_prefill_tail_stride = stride
+            return stride
+        return 1
+
     def _resolve_system_prefix_end(self, request: "Request") -> None:
         """Locate where the shared system prefix ends; keep it only off the grid."""
-        end = system_prefix_end(request, self.config.paged_cache_block_size)
+        end = system_prefix_end(
+            request,
+            self.config.paged_cache_block_size,
+            tail_stride=Scheduler._resolve_tail_stride(self),
+        )
         if end:
             request.system_prefix_end = end
 
@@ -9007,7 +9125,10 @@ class Scheduler:
         ):
             return
         branch = junction_end(
-            request, lookup.get("common_prefix_tokens", 0), block_size
+            request,
+            lookup.get("common_prefix_tokens", 0),
+            block_size,
+            tail_stride=Scheduler._resolve_tail_stride(self),
         )
         if not branch:
             return
@@ -9041,17 +9162,39 @@ class Scheduler:
 
         The tail ends at the generation prompt when it lies inside the prefill,
         at the prefill end for raw prompts, and nowhere once the marker is cached.
+        When compact FP8 QSA caches require stride-4 alignment, the tail stop
+        is aligned down to that stride.
         """
         if not boundary_enabled:
             return None, False
+        stride = max(1, int(Scheduler._resolve_tail_stride(self)))
+        block_size = self.config.paged_cache_block_size
         gen_start = getattr(request, "generation_prompt_start", 0) or 0
         prefill_end = base_size + n_tokens - 1
         if gen_start <= 0 or gen_start == prefill_end:
+            if stride > 1 and prefill_end % stride != 0:
+                target = (prefill_end // stride) * stride
+                if (
+                    target > base_size
+                    and target >= self._minimum_prefill_prefix(request)
+                    and (block_size <= 0 or target % block_size != 0)
+                ):
+                    return target, False
+                return None, False
             return None, True
         if base_size < gen_start < prefill_end:
-            if gen_start < self._minimum_prefill_prefix(request):
-                return None, False
-            return gen_start, False
+            if stride <= 1:
+                if gen_start < self._minimum_prefill_prefix(request):
+                    return None, False
+                return gen_start, False
+            target = (gen_start // stride) * stride
+            if (
+                target > base_size
+                and target >= self._minimum_prefill_prefix(request)
+                and (block_size <= 0 or target % block_size != 0)
+            ):
+                return target, False
+            return None, False
         return None, False
 
     def _prefill_system_stop(
@@ -9083,7 +9226,13 @@ class Scheduler:
     ) -> None:
         """Capture the prefill state off the block grid as a tail snapshot."""
         block_size = self.config.paged_cache_block_size
-        if block_size <= 0 or total_tokens <= 0 or total_tokens % block_size == 0:
+        tail_stride = Scheduler._resolve_tail_stride(self, prompt_cache)
+        if (
+            block_size <= 0
+            or total_tokens <= 0
+            or total_tokens % block_size == 0
+            or (tail_stride > 1 and total_tokens % tail_stride != 0)
+        ):
             return
         if total_tokens < self._minimum_prefill_prefix(request):
             return
@@ -17640,21 +17789,25 @@ class Scheduler:
                 if (
                     self._turboquant_kv_bits is not None
                     and getattr(self, "_turboquant_kv_scheme", "turboquant")
-                    in ("affine4", "affine8", "nvfp4")
+                    in _QSA_UNIFORM_SCHEMES
                     and cache_list_for_tq is not None
                     and any(_is_qsa_kv_cache(c) for c in cache_list_for_tq)
                     and self._turboquant_eligible(cache_list_for_tq)
                     and isinstance(head_dim, int)
                     and head_dim > 0
                 ):
-                    if getattr(self, "_turboquant_kv_scheme", "turboquant") == "nvfp4":
-                        quant_dtype_size = ((head_dim // 8) * 4 + (head_dim // 16)) / head_dim
-                    else:
-                        qsa_bits = int(round(float(self._turboquant_kv_bits)))
-                        quant_dtype_size = (
-                            (head_dim * qsa_bits + 31) // 32 * 4
-                            + 2 * max(1, head_dim // 64) * base_dtype_size
-                        ) / head_dim
+                    qsa_group, qsa_bits, qsa_mode = qsa_quant_params(
+                        getattr(self, "_turboquant_kv_scheme", "turboquant"),
+                        self._turboquant_kv_bits,
+                    )
+                    scale_bytes = (
+                        max(1, head_dim // qsa_group)
+                        if qsa_mode == "nvfp4"
+                        else 2 * max(1, head_dim // qsa_group) * base_dtype_size
+                    )
+                    quant_dtype_size = (
+                        (head_dim * qsa_bits + 31) // 32 * 4 + scale_bytes
+                    ) / head_dim
                     qsa_count = sum(1 for c in cache_list_for_tq if _is_qsa_kv_cache(c))
                     if self._turboquant_skip_last and qsa_count > 1:
                         qsa_kv_dtype_size = (
@@ -17853,7 +18006,14 @@ class Scheduler:
         for idx in kv_indices:
             if idx != last_kv_idx and idx < len(layer_cache_types):
                 if _is_qsa_kv_cache(cache_list[idx]):
-                    layer_cache_types[idx] = "QSAQuantizedKVCache"
+                    if type(cache_list[idx]).__name__ == "QSAFP8IndexKVCache":
+                        layer_cache_types[idx] = (
+                            "QSANVFP4KVCache"
+                            if scheme == "nvfp4"
+                            else "QSAInt8FP8KVCache"
+                        )
+                    else:
+                        layer_cache_types[idx] = "QSAQuantizedKVCache"
                 else:
                     layer_cache_types[idx] = packed_type
 
@@ -17884,11 +18044,22 @@ class Scheduler:
         try:
             set_signature = getattr(manager, "set_expected_layer_signature", None)
             if callable(set_signature):
+                qsa_kv_mode = (
+                    "nvfp4"
+                    if getattr(self, "_turboquant_kv_scheme", None) == "nvfp4"
+                    and "QSAQuantizedKVCache" in layer_cache_types
+                    else (
+                        "affine"
+                        if "QSAQuantizedKVCache" in layer_cache_types
+                        else None
+                    )
+                )
                 set_signature(
                     layer_cache_types,
                     turboquant_kv_bits=turboquant_kv_bits,
                     cachelist_subtypes=cachelist_subtypes,
                     numerics=numerics_revision_for_model(self.model),
+                    qsa_kv_mode=qsa_kv_mode,
                 )
             else:
                 manager.adopt_layer_signature_if_unset(layer_cache_types)

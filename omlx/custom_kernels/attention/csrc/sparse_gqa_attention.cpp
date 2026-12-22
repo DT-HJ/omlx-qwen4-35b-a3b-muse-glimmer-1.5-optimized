@@ -188,4 +188,197 @@ array sparse_gqa_attention(const array &queries, const array &keys,
                std::vector<array>{queries, keys, values, selected_blocks});
 }
 
+namespace {
+
+struct Qwen4QSASparseGQANVFP4Params {
+  int B;
+  int q_heads;
+  int kv_heads;
+  int qL;
+  int kL;
+  int topk;
+  int gqa_factor;
+  int q_offset;
+
+  float scale;
+
+  int64_t Q_strides[3];
+  int64_t Kw_strides[3];
+  int64_t Ks_strides[3];
+  int64_t Vw_strides[3];
+  int64_t Vs_strides[3];
+  int64_t Topk_strides[3];
+  int64_t O_strides[3];
+};
+
+class SparseGQAAttentionNVFP4Primitive : public Primitive {
+public:
+  SparseGQAAttentionNVFP4Primitive(Stream stream, float scale, int q_offset,
+                                   int key_tile, int dimension_tile)
+      : Primitive(stream), scale_(scale), q_offset_(q_offset),
+        key_tile_(key_tile), dimension_tile_(dimension_tile) {}
+
+  static bool unsupported(const array &q, const array &kw, const array &ks,
+                          const array &vw, const array &vs,
+                          const array &selected, int q_offset, int key_tile,
+                          int dimension_tile, Stream stream) {
+    if (stream.device == Device::cpu) {
+      return true;
+    }
+    if (q.dtype() != float16 && q.dtype() != bfloat16) {
+      return true;
+    }
+    if (kw.dtype() != uint32 || vw.dtype() != uint32 || ks.dtype() != uint8 ||
+        vs.dtype() != uint8 || selected.dtype() != uint32) {
+      return true;
+    }
+    if (q.ndim() != 4 || kw.ndim() != 4 || ks.ndim() != 4 || vw.ndim() != 4 ||
+        vs.ndim() != 4 || selected.ndim() != 4) {
+      return true;
+    }
+    if (!last_dim_contiguous(q) || !last_dim_contiguous(kw) ||
+        !last_dim_contiguous(ks) || !last_dim_contiguous(vw) ||
+        !last_dim_contiguous(vs) || !last_dim_contiguous(selected)) {
+      return true;
+    }
+    if (q.shape(0) != 1 || kw.shape(0) != 1 || ks.shape(0) != 1 ||
+        vw.shape(0) != 1 || vs.shape(0) != 1 || selected.shape(0) != 1 ||
+        (q.shape(1) != 16 && q.shape(1) != 24) || kw.shape(1) != 2 ||
+        ks.shape(1) != 2 || vw.shape(1) != 2 || vs.shape(1) != 2 ||
+        q.shape(3) != 256 || kw.shape(3) != 32 || vw.shape(3) != 32 ||
+        ks.shape(3) != 16 || vs.shape(3) != 16 || kw.shape(2) != ks.shape(2) ||
+        kw.shape(2) != vw.shape(2) || kw.shape(2) != vs.shape(2) ||
+        q.shape(2) <= 0 || selected.shape(1) != 1 ||
+        selected.shape(2) != q.shape(2) || selected.shape(3) != 512) {
+      return true;
+    }
+    if (q_offset < 0 || q_offset + q.shape(2) > kw.shape(2) ||
+        !((dimension_tile == 32 && (key_tile == 128 || key_tile == 256)) ||
+          (dimension_tile == 64 && (key_tile == 64 || key_tile == 128)))) {
+      return true;
+    }
+    return false;
+  }
+
+  void eval_cpu(const std::vector<array> & /* inputs */,
+                std::vector<array> & /* outputs */) override {
+    throw std::runtime_error(
+        "SparseGQAAttentionNVFP4Primitive has no CPU path.");
+  }
+
+  void eval_gpu(const std::vector<array> &inputs,
+                std::vector<array> &outputs) override {
+    auto &stream = this->stream();
+    auto &device = metal::device(stream.device);
+    const auto &q = inputs[0];
+    const auto &kw = inputs[1];
+    const auto &ks = inputs[2];
+    const auto &vw = inputs[3];
+    const auto &vs = inputs[4];
+    const auto &selected = inputs[5];
+    auto &out = outputs[0];
+
+    const int gqa = q.shape(1) / kw.shape(1);
+    constexpr int dim = 256;
+    constexpr int wm = 2;
+    constexpr int hpad = 16;
+
+    out.set_data(allocator::malloc(out.nbytes()));
+    Qwen4QSASparseGQANVFP4Params params{
+        /* int B = */ 1,
+        q.shape(1),
+        kw.shape(1),
+        /* int qL = */ q.shape(2),
+        /* int kL = */ kw.shape(2),
+        /* int topk = */ selected.shape(3),
+        /* int gqa_factor = */ gqa,
+        /* int q_offset = */ q_offset_,
+        /* float scale = */ scale_,
+        /* int64_t Q_strides[3] = */ {q.strides(0), q.strides(1), q.strides(2)},
+        /* int64_t Kw_strides[3] = */
+        {kw.strides(0), kw.strides(1), kw.strides(2)},
+        /* int64_t Ks_strides[3] = */
+        {ks.strides(0), ks.strides(1), ks.strides(2)},
+        /* int64_t Vw_strides[3] = */
+        {vw.strides(0), vw.strides(1), vw.strides(2)},
+        /* int64_t Vs_strides[3] = */
+        {vs.strides(0), vs.strides(1), vs.strides(2)},
+        /* int64_t Topk_strides[3] = */
+        {selected.strides(0), selected.strides(1), selected.strides(2)},
+        /* int64_t O_strides[3] = */
+        {out.strides(0), out.strides(1), out.strides(2)}};
+
+    std::string kernel_name;
+    concatenate(kernel_name, "qwen4_qsa_sparse_gqa_nvfp4_", type_to_name(q),
+                "_bk", key_tile_, "_dc", dimension_tile_, "_gqa", gqa, "_hp",
+                hpad, "_d", dim, "_wm", wm);
+
+    auto library = device.get_library("omlx_attention_kernels", binary_dir());
+    auto kernel = device.get_kernel(kernel_name, library);
+    auto &encoder = metal::get_command_encoder(stream);
+    encoder.set_compute_pipeline_state(kernel);
+    encoder.set_input_array(q, 0);
+    encoder.set_input_array(kw, 1);
+    encoder.set_input_array(ks, 2);
+    encoder.set_input_array(vw, 3);
+    encoder.set_input_array(vs, 4);
+    encoder.set_input_array(selected, 5);
+    encoder.set_output_array(out, 6);
+    encoder.set_bytes(params, 7);
+    encoder.dispatch_threadgroups(MTL::Size(q.shape(2), kw.shape(1), 1),
+                                  MTL::Size(32, wm, 1));
+  }
+
+  DEFINE_NAME(OMLXSparseGQAAttentionNVFP4)
+  DEFINE_INPUT_OUTPUT_SHAPE()
+  bool is_equivalent(const Primitive &other) const override {
+    const auto &rhs =
+        static_cast<const SparseGQAAttentionNVFP4Primitive &>(other);
+    return scale_ == rhs.scale_ && q_offset_ == rhs.q_offset_ &&
+           key_tile_ == rhs.key_tile_ && dimension_tile_ == rhs.dimension_tile_;
+  }
+  auto state() const {
+    return std::make_tuple(nullptr, scale_, q_offset_, key_tile_,
+                           dimension_tile_);
+  }
+
+private:
+  float scale_;
+  int q_offset_;
+  int key_tile_;
+  int dimension_tile_;
+};
+
+} // namespace
+
+array sparse_gqa_attention_nvfp4(const array &queries, const array &k_weights,
+                                 const array &k_scales, const array &v_weights,
+                                 const array &v_scales,
+                                 const array &selected_blocks, float scale,
+                                 int q_offset, int key_tile, int dimension_tile,
+                                 StreamOrDevice s) {
+  auto stream = to_stream(s);
+  if (SparseGQAAttentionNVFP4Primitive::unsupported(
+          queries, k_weights, k_scales, v_weights, v_scales, selected_blocks,
+          q_offset, key_tile, dimension_tile, stream)) {
+    std::ostringstream msg;
+    msg << "[attention.sparse_gqa_attention_nvfp4] expected "
+        << "q=[1,16|24,M,256], kw/vw=[1,2,K,32] uint32, ks/vs=[1,2,K,16] uint8,"
+        << " uint32 selected=[1,1,M,512], q_offset>=0; got " << queries.shape()
+        << ", " << k_weights.shape() << ", " << k_scales.shape() << ", "
+        << v_weights.shape() << ", " << v_scales.shape() << ", "
+        << selected_blocks.shape() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
+  Shape out_shape{queries.shape(0), queries.shape(1), queries.shape(2),
+                  queries.shape(3)};
+  return array(
+      std::move(out_shape), queries.dtype(),
+      std::make_shared<SparseGQAAttentionNVFP4Primitive>(
+          stream, scale, q_offset, key_tile, dimension_tile),
+      std::vector<array>{queries, k_weights, k_scales, v_weights, v_scales,
+                         selected_blocks});
+}
+
 } // namespace omlx::attention

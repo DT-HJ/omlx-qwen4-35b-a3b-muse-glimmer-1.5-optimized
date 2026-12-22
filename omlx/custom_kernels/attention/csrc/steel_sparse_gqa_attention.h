@@ -320,3 +320,305 @@ qwen4_qsa_sparse_gqa_attention(
                                        short2(D - sn, rows_left));
   }
 }
+
+METAL_FUNC float qsa_steel_e4m3_scale_14(uchar bits) {
+  if ((bits & 0x7Fu) == 0x7Fu) {
+    return NAN;
+  }
+  return float(as_type<half>(ushort((bits & 127u) << 7))) * 4194304.0f;
+}
+
+METAL_FUNC float qsa_steel_nvfp4_mag(uint nib) {
+  const float mag = float(as_type<half>(ushort((nib & 7u) << 9)));
+  return (nib & 8u) ? -mag : mag;
+}
+
+// Non-NAX (M1/M2/M3/M4) Steel MMA Qwen4 QSA main attention with on-chip
+// QAT NVFP4 (group_size=16, E2M1 + E4M3FN scales) K/V dequantization.
+// Eliminates the per-chunk [Q, 2051, D] gather+dequant DRAM materialization.
+// clang-format off
+template <
+    typename T,
+    int BK,
+    int DC,
+    int GQA,
+    int H_PAD,
+    int D,
+    int WM,
+    typename IndexT,
+    typename AccumType = float>
+[[kernel, max_total_threads_per_threadgroup(WM * 32)]] void
+qwen4_qsa_sparse_gqa_attention_nvfp4(
+    const device T* Q [[buffer(0)]],
+    const device uint* Kw [[buffer(1)]],
+    const device uchar* Ks [[buffer(2)]],
+    const device uint* Vw [[buffer(3)]],
+    const device uchar* Vs [[buffer(4)]],
+    const device IndexT* Topk [[buffer(5)]],
+    device T* O [[buffer(6)]],
+    const constant Qwen4QSASparseGQANVFP4Params* params [[buffer(7)]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]],
+    uint3 tid [[threadgroup_position_in_grid]]) { // clang-format on
+
+  constexpr short kFragSize = 8;
+  constexpr short padQ = 16 / sizeof(T);
+  constexpr short padK = 16 / sizeof(T);
+  constexpr short padV = 16 / sizeof(T);
+
+  constexpr short LDQ = DC + padQ;
+  constexpr short LDK = BK + padK;
+  constexpr short LDV = DC + padV;
+
+  constexpr int kNWarps = WM;
+  constexpr int TQ = H_PAD / (kNWarps * kFragSize);
+  constexpr int TK = BK / kFragSize;
+  constexpr int TDC = DC / kFragSize;
+  constexpr int D_CHUNKS = D / DC;
+
+  static_assert(GQA <= H_PAD, "Qwen GQA heads must fit the padded MMA tile.");
+  static_assert(TQ == 1, "Qwen sparse GQA expects one query-head tile.");
+  static_assert(H_PAD % (kNWarps * kFragSize) == 0,
+                "Padded query heads must divide evenly across simdgroups.");
+  static_assert(BK % kFragSize == 0, "BK must be a multiple of eight.");
+  static_assert(DC % 16 == 0, "DC must be a multiple of NVFP4 group_size=16.");
+  static_assert(D % DC == 0, "Head dimension must divide DC.");
+
+  constexpr int tgp_size = WM * 32;
+  const int lane = int(simd_group_id * 32 + simd_lane_id);
+  const int q_pos = int(tid.x);
+  const int kv_head = int(tid.y);
+  const int b = int(tid.z);
+
+  threadgroup T Qs[H_PAD * LDQ];
+  threadgroup T KVs[(BK * LDV > DC * LDK) ? BK * LDV : DC * LDK];
+  threadgroup int selected[BK];
+
+  using MMAFragAcc = BaseMMAFrag<AccumType, kFragSize, kFragSize>;
+  MMATile<AccumType, TQ, 1, MMAFragAcc> Qtile;
+  MMATile<AccumType, 1, TK, MMAFragAcc> Ktile;
+  MMATile<AccumType, TQ, TK, MMAFragAcc> Stile;
+  MMATile<AccumType, 1, 1, MMAFragAcc> Vtile;
+  MMATile<AccumType, TQ, D_CHUNKS * TDC, MMAFragAcc> Otile;
+  Otile.clear();
+
+  const short2 simd_coord = MMAFragAcc::get_coord(simd_lane_id);
+  const short sm = simd_coord.y;
+  const short sn = simd_coord.x;
+  const short tm = kFragSize * TQ * simd_group_id;
+  const short Qs_offset = (tm + sm) * LDQ + sn;
+  const short Ks_offset = sm * LDK + sn;
+  const short Vs_offset = sm * LDV + sn;
+
+  const AccumType scale = AccumType(params->scale * M_LOG2E_F);
+  constexpr short rows_per_thread = decltype(Stile)::kRowsPerThread;
+  AccumType max_score[rows_per_thread];
+  AccumType sum_score[rows_per_thread] = {0};
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < rows_per_thread; ++i) {
+    max_score[i] = Limits<AccumType>::finite_min;
+  }
+
+  const int query_head_base = kv_head * GQA;
+  const device T *q_base = Q + size_t(b) * params->Q_strides[0] +
+                           size_t(query_head_base) * params->Q_strides[1] +
+                           size_t(q_pos) * params->Q_strides[2];
+  const device uint *kw_base = Kw + size_t(b) * params->Kw_strides[0] +
+                               size_t(kv_head) * params->Kw_strides[1];
+  const device uchar *ks_base = Ks + size_t(b) * params->Ks_strides[0] +
+                                size_t(kv_head) * params->Ks_strides[1];
+  const device uint *vw_base = Vw + size_t(b) * params->Vw_strides[0] +
+                               size_t(kv_head) * params->Vw_strides[1];
+  const device uchar *vs_base = Vs + size_t(b) * params->Vs_strides[0] +
+                                size_t(kv_head) * params->Vs_strides[1];
+  const device IndexT *topk_base = Topk + size_t(b) * params->Topk_strides[0] +
+                                   size_t(q_pos) * params->Topk_strides[2];
+
+  const int q_abs = params->q_offset + q_pos;
+  constexpr int kCompressRatio = 4;
+  constexpr int kTail = kCompressRatio - 1;
+  const int selected_tokens = params->topk * kCompressRatio + kTail;
+  const int complete_blocks = (q_abs + 1) / kCompressRatio;
+  const int valid_blocks = metal::min(params->topk, complete_blocks);
+  const int n_tiles = (selected_tokens + BK - 1) / BK;
+
+  for (int ktile = 0; ktile < n_tiles; ++ktile) {
+    const int topk_off = ktile * BK;
+    for (int k = lane; k < BK; k += tgp_size) {
+      const int slot = topk_off + k;
+      int k_pos = -1;
+      if (slot < params->topk * kCompressRatio) {
+        const int block_slot = slot / kCompressRatio;
+        if (block_slot < valid_blocks) {
+          const IndexT raw_block = topk_base[block_slot];
+          const ulong candidate = ulong(raw_block) * ulong(kCompressRatio) +
+                                  ulong(slot % kCompressRatio);
+          if (candidate < ulong(params->kL) && candidate <= ulong(q_abs)) {
+            k_pos = int(candidate);
+          }
+        }
+      } else if (slot < selected_tokens) {
+        const int tail_offset = slot - params->topk * kCompressRatio;
+        const int candidate = complete_blocks * kCompressRatio + tail_offset;
+        if (candidate < params->kL && candidate <= q_abs) {
+          k_pos = candidate;
+        }
+      }
+      selected[k] = k_pos;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    Stile.clear();
+    STEEL_PRAGMA_UNROLL
+    for (short dchunk = 0; dchunk < D_CHUNKS; ++dchunk) {
+      const int dbase = int(dchunk) * DC;
+      for (int elem = lane; elem < H_PAD * (DC / 8); elem += tgp_size) {
+        const int h = elem / (DC / 8);
+        const int d8 = elem - h * (DC / 8);
+        uint4 word = uint4(0);
+        if (h < GQA) {
+          word = *((const device uint4 *)(q_base +
+                                          size_t(h) * params->Q_strides[1] +
+                                          dbase) +
+                   d8);
+        }
+        *((threadgroup uint4 *)(Qs + h * LDQ) + d8) = word;
+      }
+      for (int elem = lane; elem < BK * (DC / 8); elem += tgp_size) {
+        const int k = elem / (DC / 8);
+        const int d8 = elem - k * (DC / 8);
+        const int k_pos = selected[k];
+        const int d = d8 * 8;
+        if (k_pos >= 0) {
+          const int word_idx = (dbase >> 3) + d8;
+          const uint packed =
+              kw_base[size_t(k_pos) * params->Kw_strides[2] + word_idx];
+          const float sc = qsa_steel_e4m3_scale_14(
+              ks_base[size_t(k_pos) * params->Ks_strides[2] + (word_idx >> 1)]);
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < 8; ++e) {
+            KVs[k + (d + e) * LDK] =
+                static_cast<T>(qsa_steel_nvfp4_mag(packed >> (4 * e)) * sc);
+          }
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < 8; ++e) {
+            KVs[k + (d + e) * LDK] = T(0);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      STEEL_PRAGMA_UNROLL
+      for (short dd = 0; dd < TDC; ++dd) {
+        simdgroup_barrier(mem_flags::mem_none);
+        Qtile.template load<T, 1, 1, LDQ, 1>(&Qs[Qs_offset + dd * kFragSize]);
+        Ktile.template load<T, 1, 1, LDK, 1>(
+            &KVs[Ks_offset + dd * kFragSize * LDK]);
+        simdgroup_barrier(mem_flags::mem_none);
+        tile_matmad(Stile, Qtile, Ktile, Stile);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < decltype(Stile)::kElemsPerTile; ++i) {
+      Stile.elems()[i] *= scale;
+    }
+    {
+      using stile_t = decltype(Stile);
+      using selem_t = typename stile_t::elem_type;
+      constexpr auto neg_inf = selem_t(-INFINITY);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < stile_t::kTileRows; ++i) {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < stile_t::kTileCols; ++j) {
+          const short col_pos = sn + j * stile_t::kFragCols;
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < stile_t::MMAFrag_t::kElemCols; ++e) {
+            if (selected[col_pos + e] < 0) {
+              Stile.frag_at(i, j)[e] = neg_inf;
+            }
+          }
+        }
+      }
+    }
+
+    AccumType new_max[rows_per_thread];
+    AccumType factor[rows_per_thread];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < rows_per_thread; ++i) {
+      new_max[i] = max_score[i];
+    }
+    Stile.template row_reduce<Qwen4SparseMaxOp>(new_max);
+    Stile.template row_bin_op<Qwen4SparseExpSubOp>(new_max);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < rows_per_thread; ++i) {
+      factor[i] = fast::exp2(max_score[i] - new_max[i]);
+      max_score[i] = new_max[i];
+    }
+    AccumType sum_score_tmp[rows_per_thread] = {0};
+    Stile.template row_reduce<Qwen4SparseSumOp>(sum_score_tmp);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < rows_per_thread; ++i) {
+      sum_score[i] = sum_score[i] * factor[i] + sum_score_tmp[i];
+    }
+    Otile.template row_bin_op<Qwen4SparseMulOp>(factor);
+
+    STEEL_PRAGMA_UNROLL
+    for (short vchunk = 0; vchunk < D_CHUNKS; ++vchunk) {
+      const int dbase = int(vchunk) * DC;
+      for (int elem = lane; elem < BK * (DC / 8); elem += tgp_size) {
+        const int k = elem / (DC / 8);
+        const int d8 = elem - k * (DC / 8);
+        const int k_pos = selected[k];
+        T vals[8];
+        if (k_pos >= 0) {
+          const int word_idx = (dbase >> 3) + d8;
+          const uint packed =
+              vw_base[size_t(k_pos) * params->Vw_strides[2] + word_idx];
+          const float sc = qsa_steel_e4m3_scale_14(
+              vs_base[size_t(k_pos) * params->Vs_strides[2] + (word_idx >> 1)]);
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < 8; ++e) {
+            vals[e] =
+                static_cast<T>(qsa_steel_nvfp4_mag(packed >> (4 * e)) * sc);
+          }
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short e = 0; e < 8; ++e) {
+            vals[e] = T(0);
+          }
+        }
+        *((threadgroup uint4 *)(KVs + k * LDV) + d8) = *(thread uint4 *)vals;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      STEEL_PRAGMA_UNROLL
+      for (short iq = 0; iq < TQ; ++iq) {
+        STEEL_PRAGMA_UNROLL
+        for (short id = 0; id < TDC; ++id) {
+          STEEL_PRAGMA_UNROLL
+          for (short ik = 0; ik < TK; ++ik) {
+            const short kk = ik * kFragSize;
+            const short dd = id * kFragSize;
+            Vtile.template load<T, 1, 1, LDV, 1>(
+                &KVs[Vs_offset + kk * LDV + dd]);
+            MMAFragAcc::mma(Otile.frag_at(iq, vchunk * TDC + id),
+                            Stile.frag_at(iq, ik), Vtile.frag_at(0, 0),
+                            Otile.frag_at(iq, vchunk * TDC + id));
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  Otile.template row_bin_op<Qwen4SparseDivOp>(sum_score);
+  device T *out = O + size_t(b) * params->O_strides[0] +
+                  size_t(query_head_base + tm + sm) * params->O_strides[1] +
+                  size_t(q_pos) * params->O_strides[2] + sn;
+  const short rows_left = short(GQA - (tm + sm));
+  if (rows_left > 0) {
+    Otile.template store_safe<T, 1, 1>(out, params->O_strides[1],
+                                       short2(D - sn, rows_left));
+  }
+}
