@@ -1,3 +1,11 @@
+> [!WARNING]
+> **Muse Glimmer 1.5: we recommend `oQ4e` weights with the `affine4` KV cache.** Meta trained the INT4 weights and INT4 KV cache with QAD, but in our tests that did not pay off. Against a BF16 reference, the INT4 weights drifted much further than `oQ4e` (mean KL 0.061 vs 0.025). The INT4 KV cache was only slightly closer than `affine4` and uses about 18% more memory. Use the QAD path only if you are curious about it.
+
+> [!WARNING]
+> **Qwen4-35B-A3B: we recommend `oQ8e` weights with the `affine4` KV cache.** The NVFP4 KV cache and FP8 indexer follow Qwen's QAT setup, but we measured no quality gain from either over `affine4` and the BF16 indexer. Treat them as experimental.
+
+**A note from me.** My quality tests used NLL and KLD on a limited corpus, so please do not take them as the final word either; my implementation may also fall short. I wanted to run Qwen4 and Muse Glimmer 1.5 as close to their QAT and QAD setups as I could, and in real work the quality felt very satisfying. Still, I cannot rule out that these are simply very good models, so I am going back to oMLX's more standard quantization. I learned a lot, and I will keep sharing things I am curious about as experimental forks from time to time. Thank you.
+
 # oMLX (QAT/QAD fork)
 
 A fork of [oMLX](https://github.com/jundot/omlx) whose purpose is an
