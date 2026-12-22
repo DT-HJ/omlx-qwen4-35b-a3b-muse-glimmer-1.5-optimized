@@ -583,6 +583,9 @@ def oq_a8_muse_projections(
 
 def _make_patched_muse_attention(orig_call):
     def patched(self, x, mask=None, cache=None):
+        # Resolve the fallback through the class attribute so a late Q4
+        # prefill patch inserted under A8 via _wrap_under_a8 takes effect.
+        inner = getattr(type(self), "_omlx_oq_a8_original_call", orig_call)
         config = getattr(self, _CONFIG_ATTR, None)
         if (
             config is None
@@ -590,15 +593,15 @@ def _make_patched_muse_attention(orig_call):
             or x.shape[-2] <= 1
             or x.shape[-2] < config.min_tokens
         ):
-            return orig_call(self, x, mask=mask, cache=cache)
+            return inner(self, x, mask=mask, cache=cache)
         o_plan = classify_linear(self.o_proj)
         if o_plan is None:
-            return orig_call(self, x, mask=mask, cache=cache)
+            return inner(self, x, mask=mask, cache=cache)
         projections = oq_a8_muse_projections(
             self, x, ("q_proj", "k_proj", "v_proj", "gate_proj")
         )
         if projections is None:
-            return orig_call(self, x, mask=mask, cache=cache)
+            return inner(self, x, mask=mask, cache=cache)
 
         from mlx_vlm.models.muse_glimmer import language as muse_language
 

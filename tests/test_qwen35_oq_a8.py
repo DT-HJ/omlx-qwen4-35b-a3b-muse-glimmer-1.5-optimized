@@ -1631,3 +1631,20 @@ def test_muse_glimmer_q4_patch_reverse_order_keeps_a8_outermost(monkeypatch):
                     delattr(cls, attr)
                 elif val is not None:
                     setattr(cls, attr, val)
+
+
+def test_muse_a8_attention_fallback_sees_late_inner_wrapper():
+    """A Q4 wrapper installed under A8 afterwards must still be reached."""
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    class FakeAttention:
+        pass
+
+    FakeAttention.__call__ = dispatch._make_patched_muse_attention(
+        lambda self, x, mask=None, cache=None: "original"
+    )
+    FakeAttention._omlx_oq_a8_original_call = lambda self, x, mask=None, cache=None: (
+        "late"
+    )
+
+    assert FakeAttention()(mx.zeros((1, 1, 4))) == "late"
