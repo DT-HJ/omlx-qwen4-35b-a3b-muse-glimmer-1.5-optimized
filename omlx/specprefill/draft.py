@@ -67,6 +67,8 @@ _SLICEABLE_CACHE_TYPES = frozenset(
         "BatchAffine4KVCache",
         "Affine8KVCache",
         "BatchAffine8KVCache",
+        "Q4Gs32Zpf16KVCache",
+        "BatchQ4Gs32Zpf16KVCache",
         "ChunkedKVCache",
         "MiniMaxM3KVCache",
         "QSAKVCache",
