@@ -109,6 +109,7 @@ final class ModelSettingsScreenVM {
             ("affine4", "Affine4 · 4-bit"),
             ("affine8", "Affine8 · 8-bit"),
             ("nvfp4", "NVFP4 · 4-bit"),
+            ("q4_gs32_zpf16", "Q4 GS32 ZPF16 · 4-bit"),
         ]
     }
 
@@ -968,7 +969,7 @@ final class ModelSettingsScreenVM {
         case .turboquantKvEnabled:     patch.turboquantKvEnabled = turboquantKvEnabled
         case .turboquantKvScheme:
             patch.turboquantKvScheme = turboquantKvScheme
-            if turboquantKvScheme == "affine4" || turboquantKvScheme == "nvfp4" {
+            if turboquantKvScheme == "affine4" || turboquantKvScheme == "nvfp4" || turboquantKvScheme == "q4_gs32_zpf16" {
                 turboquantKvBits = "4"
                 patch.turboquantKvBits = 4
             } else if turboquantKvScheme == "affine8" {

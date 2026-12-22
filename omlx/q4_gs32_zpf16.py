@@ -22,9 +22,12 @@ For head_dim=128, n_kv_heads=2, and 13 global layers (Glimmer 1.5):
 
 from __future__ import annotations
 
+import json
 import logging
 import struct
+from dataclasses import replace
 from functools import cache, lru_cache
+from pathlib import Path
 
 import mlx.core as mx
 from mlx_vlm.turboquant import (
@@ -59,6 +62,7 @@ __all__ = [
     "Q4Gs32Zpf16KVCache",
     "BatchQ4Gs32Zpf16KVCache",
     "is_muse_glimmer_int4_checkpoint",
+    "with_default_kv_settings",
 ]
 
 _MIN_NATIVE_TOKENS = 128
@@ -87,8 +91,41 @@ def is_muse_glimmer_int4_checkpoint(model_config: dict | None) -> bool:
     bits = qcfg.get("bits")
     if bits != 4:
         return False
+    # Mixed-precision (oQ) exports also report a 4-bit base width, but carry
+    # 5/6-bit layer overrides; the QAD INT4 export only uses 4 and 8.
+    if any(
+        isinstance(v, dict) and v.get("bits") not in (None, 4, 8)
+        for v in qcfg.values()
+    ):
+        return False
     layer_types = text_config.get("layer_types") or model_config.get("layer_types") or []
     return "full_attention" in layer_types
+
+
+def with_default_kv_settings(settings, model_path):
+    """Turn on the trained KV cache for Glimmer 1.5 INT4 when KV is unset.
+
+    ``turboquant_kv_enabled`` of ``None`` means the user never chose, while
+    ``False`` is an explicit opt-out. Returns ``settings`` unchanged unless the
+    default applies.
+    """
+    if settings.turboquant_kv_enabled is not None or settings.vlm_mtp_enabled:
+        return settings
+    if not model_path:
+        return settings
+    try:
+        config = json.loads((Path(model_path) / "config.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return settings
+    if not is_muse_glimmer_int4_checkpoint(config):
+        return settings
+    return replace(
+        settings,
+        turboquant_kv_enabled=True,
+        turboquant_kv_scheme="q4_gs32_zpf16",
+        turboquant_kv_bits=4.0,
+        turboquant_skip_last=False,
+    )
 
 
 def _float_bits(value: float) -> int:

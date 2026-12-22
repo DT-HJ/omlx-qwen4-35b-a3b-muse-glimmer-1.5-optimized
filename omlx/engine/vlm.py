@@ -2831,39 +2831,15 @@ class VLMBatchedEngine(BaseEngine):
         # their slots and the next decode step grows them back.
         wire_moe_offload_slot_hooks(scheduler, self._vlm_model)
         if self._model_settings is not None:
-            tq_enabled = getattr(self._model_settings, "turboquant_kv_enabled", False)
-            tq_scheme = getattr(
-                self._model_settings, "turboquant_kv_scheme", "turboquant"
-            )
-            tq_bits = float(getattr(self._model_settings, "turboquant_kv_bits", 4))
-            tq_skip_last = getattr(
-                self._model_settings, "turboquant_skip_last", True
-            )
-            # Default Muse Glimmer 1.5 INT4 checkpoints to their QAD-trained
-            # dynamic q4_gs32_zpf16 KV cache unless the user explicitly configured
-            # a KV compression setting.
-            # NOTE (decision pending): ModelSettings.turboquant_kv_enabled
-            # currently defaults to bool=False, so `_explicit_kv is None` is
-            # unreachable until an explicit decision changes it to
-            # Optional[bool]=None (or tracks explicit persistence separately).
-            # Left disabled by default here to avoid silently enabling KV
-            # compression before approval.
-            from ..q4_gs32_zpf16 import is_muse_glimmer_int4_checkpoint
+            from ..q4_gs32_zpf16 import with_default_kv_settings
 
-            _explicit_kv = getattr(self._model_settings, "turboquant_kv_enabled", None)
-            _model_cfg = getattr(self, "_model_config", None) or getattr(
-                self._vlm_model, "config", None
+            kv_settings = with_default_kv_settings(
+                self._model_settings, self._model_name
             )
-            if (
-                not tq_enabled
-                and _explicit_kv is None
-                and isinstance(_model_cfg, dict)
-                and is_muse_glimmer_int4_checkpoint(_model_cfg)
-            ):
-                tq_enabled = True
-                tq_scheme = "q4_gs32_zpf16"
-                tq_bits = 4.0
-                tq_skip_last = False
+            tq_enabled = getattr(kv_settings, "turboquant_kv_enabled", False)
+            tq_scheme = getattr(kv_settings, "turboquant_kv_scheme", "turboquant")
+            tq_bits = float(getattr(kv_settings, "turboquant_kv_bits", 4))
+            tq_skip_last = getattr(kv_settings, "turboquant_skip_last", True)
             if tq_enabled and self.model_type == "glm5_next":
                 logger.warning(
                     "TurboQuant KV cache is not supported for GLM-5.3-Flash's "

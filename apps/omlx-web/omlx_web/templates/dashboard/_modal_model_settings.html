@@ -944,12 +944,13 @@
                                 <div>
                                     <label for="kv-compression-format" class="block text-xs font-bold uppercase tracking-wider text-neutral-500 mb-2">{{ t('modal.model_settings.kv_compression_format') }}</label>
                                     <select id="kv-compression-format" x-model="modelSettings.turboquant_kv_scheme"
-                                            @change="if (modelSettings.turboquant_kv_scheme === 'affine4' || modelSettings.turboquant_kv_scheme === 'nvfp4') modelSettings.turboquant_kv_bits = 4; else if (modelSettings.turboquant_kv_scheme === 'affine8') modelSettings.turboquant_kv_bits = 8"
+                                            @change="if (modelSettings.turboquant_kv_scheme === 'affine4' || modelSettings.turboquant_kv_scheme === 'nvfp4' || modelSettings.turboquant_kv_scheme === 'q4_gs32_zpf16') modelSettings.turboquant_kv_bits = 4; else if (modelSettings.turboquant_kv_scheme === 'affine8') modelSettings.turboquant_kv_bits = 8"
                                             class="w-full px-4 py-2.5 border border-neutral-200 rounded-lg text-sm focus:ring-2 focus:ring-neutral-900 focus:border-transparent transition-all bg-white">
                                         <option value="turboquant">{{ t('modal.model_settings.kv_compression_turboquant') }}</option>
                                         <option value="affine4">{{ t('modal.model_settings.kv_compression_affine4') }}</option>
                                         <option value="affine8">{{ t('modal.model_settings.kv_compression_affine8') }}</option>
                                         <option value="nvfp4">{{ t('modal.model_settings.kv_compression_nvfp4') }}</option>
+                                        <option value="q4_gs32_zpf16">Q4 GS32 ZPF16 (4-bit, Muse Glimmer)</option>
                                     </select>
                                 </div>
                                 <p x-show="modelSettings.turboquant_kv_scheme === 'affine4'" class="text-xs text-neutral-500">{{ t('modal.model_settings.kv_compression_affine4_hint') }}</p>

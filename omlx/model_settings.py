@@ -597,7 +597,7 @@ class ModelSettings:
     guided_grammar: Optional[str] = None
 
     # KV cache compression
-    turboquant_kv_enabled: bool = False
+    turboquant_kv_enabled: Optional[bool] = None  # None = never chosen
     turboquant_kv_scheme: str = "turboquant"
     turboquant_kv_bits: float = 4  # 2, 2.5, 3, 3.5, 4, 6, 8
     turboquant_skip_last: bool = (

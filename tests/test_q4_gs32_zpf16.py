@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Unit tests for Muse Glimmer 1.5 learned-grid q4_gs32_zpf16 KV cache."""
 
+import json
 import mlx.core as mx
 import pytest
 
@@ -298,3 +299,32 @@ def test_cold_prefill_direct_buffer_ownership_over_1024():
         mx.max(mx.abs(out_d.astype(mx.float32) - ref_d.astype(mx.float32))).item()
     )
     assert max_err < 5e-2, f"decode max_err={max_err}"
+
+
+def test_default_kv_applies_only_to_unset_int4(tmp_path):
+    from omlx.model_settings import ModelSettings
+    from omlx.q4_gs32_zpf16 import with_default_kv_settings
+
+    def write(overrides):
+        cfg = {
+            "model_type": "muse_glimmer",
+            "quantization_config": {"bits": 4, "group_size": 64, **overrides},
+            "text_config": {"layer_types": ["full_attention"]},
+        }
+        (tmp_path / "config.json").write_text(json.dumps(cfg))
+
+    write({"a": {"bits": 8, "group_size": 32}})
+    on = with_default_kv_settings(ModelSettings(), tmp_path)
+    assert on.turboquant_kv_enabled is True
+    assert on.turboquant_kv_scheme == "q4_gs32_zpf16"
+    assert on.turboquant_skip_last is False
+
+    for kept in (
+        ModelSettings(turboquant_kv_enabled=False),
+        ModelSettings(vlm_mtp_enabled=True),
+    ):
+        assert with_default_kv_settings(kept, tmp_path) is kept
+
+    write({"a": {"bits": 5, "group_size": 64}})  # oQ mixed precision
+    unset = ModelSettings()
+    assert with_default_kv_settings(unset, tmp_path) is unset

@@ -118,6 +118,7 @@ from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.routes import helper_status as prefill_helper_status
 from ..prefill_helper.manager import release_helper as release_prefill_helper
 from ..prefill_helper.routes import prepare_unloaded as prepare_prefill_helper
+from ..q4_gs32_zpf16 import with_default_kv_settings
 from ..request import live_decode_rate
 from ..torch_runtime import latest_transformers, torch_runtime
 from ..settings import (
@@ -1257,7 +1258,7 @@ def _sanitize_diffusion_settings_dict(settings: dict) -> None:
     settings["force_sampling"] = False
     settings["thinking_budget_enabled"] = False
     settings["guided_grammar_enabled"] = False
-    settings["turboquant_kv_enabled"] = False
+    settings["turboquant_kv_enabled"] = None  # back to the model default
     settings["turboquant_kv_scheme"] = "turboquant"
     settings["turboquant_kv_bits"] = 4
     settings["turboquant_skip_last"] = True
@@ -2862,7 +2863,10 @@ async def list_models(is_admin: bool = Depends(require_admin)):
 
         # Add settings if available
         if settings:
-            model_data["settings"] = asdict(settings)
+            # Report the KV cache the engine will actually use.
+            model_data["settings"] = asdict(
+                with_default_kv_settings(settings, model_info.get("model_path"))
+            )
         if settings_manager:
             model_data["exposed_profiles"] = [
                 profile
@@ -3212,6 +3216,10 @@ async def update_model_settings(
 
     # Get current settings
     current_settings = settings_manager.get_settings(model_id)
+    # Persist the default KV cache along with the first save, so that saving
+    # unrelated settings does not change the cache format.
+    if not request.vlm_mtp_enabled:
+        current_settings = with_default_kv_settings(current_settings, entry.model_path)
 
     # Apply updates — use model_fields_set to distinguish "sent as null"
     # (clear to default) from "not sent" (don't touch).
@@ -3438,7 +3446,7 @@ async def update_model_settings(
         )
     # KV cache compression settings
     if "turboquant_kv_enabled" in sent:
-        current_settings.turboquant_kv_enabled = request.turboquant_kv_enabled or False
+        current_settings.turboquant_kv_enabled = request.turboquant_kv_enabled
     current_settings.turboquant_kv_scheme = kv_scheme
     current_settings.turboquant_kv_bits = kv_bits
     if "turboquant_skip_last" in sent:

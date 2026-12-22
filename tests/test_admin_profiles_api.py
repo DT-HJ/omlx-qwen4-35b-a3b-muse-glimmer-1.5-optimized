@@ -1850,7 +1850,7 @@ class TestSettingsSnapshotRoutes:
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["applied"]["top_p"] is None
-        assert body["applied"]["turboquant_kv_enabled"] is False
+        assert body["applied"]["turboquant_kv_enabled"] is None
         assert body["applied"]["index_cache_freq"] is None
         saved = mgr.get_settings("model-a")
         assert body["applied"] == {
